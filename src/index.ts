@@ -110,6 +110,10 @@ app.post("/chat", async (c) => {
     );
   }
 
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new RagServiceError("Request body must be a JSON object.", "INVALID_CHAT_REQUEST", 400);
+  }
+
   const raw = body as Record<string, unknown>;
   const chatRequest: ChatRequest = {
     message: typeof raw.message === "string" ? raw.message.trim() : "",
@@ -175,10 +179,17 @@ app.post("/chat/confirm", async (c) => {
     throw new RagServiceError("Invalid JSON body.", "INVALID_CONFIRM_REQUEST", 400);
   }
 
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new RagServiceError("Request body must be a JSON object.", "INVALID_CONFIRM_REQUEST", 400);
+  }
+
   const raw = body as Record<string, unknown>;
   const actionId = typeof raw.actionId === "string" ? raw.actionId : "";
   const sessionId = typeof raw.sessionId === "string" ? raw.sessionId : "";
-  const confirm = Boolean(raw.confirm);
+  if (typeof raw.confirm !== "boolean") {
+    throw new RagServiceError("confirm must be a boolean.", "INVALID_CONFIRM_REQUEST", 400);
+  }
+  const confirm = raw.confirm;
 
   if (!UUID_PATTERN.test(actionId)) {
     throw new RagServiceError("actionId is required.", "INVALID_CONFIRM_REQUEST", 400);
@@ -251,6 +262,10 @@ app.post("/ingest", async (c) => {
       "INVALID_INGEST_REQUEST",
       400,
     );
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new RagServiceError("Request body must be a JSON object.", "INVALID_INGEST_REQUEST", 400);
   }
 
   const raw = body as Record<string, unknown>;
