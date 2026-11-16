@@ -1,6 +1,8 @@
 import { logger } from "./lib/logger";
 import * as adminClient from "./admin-client";
 import { config } from "./config";
+import { assessWithJev, isOutputUnsafe, type JevAssessment } from "./jev-guardrails";
+import { resolveAgentConfig } from "./llm-config-service";
 import { embedTexts, generateText } from "./embedding";
 import { RagServiceError } from "./errors";
 import {
@@ -60,6 +62,43 @@ function resolveToolName(
     return "freelance_profile_lookup";
   }
   return null;
+}
+
+function queryPlanFromAssessment(
+  message: string,
+  assessment: JevAssessment,
+): QueryPlan {
+  const fallback = fallbackQueryPlan(message);
+  const toolName = assessment.wantsQuote
+    ? "feature_pricing_quote"
+    : assessment.wantsProfile
+      ? "freelance_profile_lookup"
+      : null;
+  const needsPortfolioContext = assessment.needsPortfolioSearch;
+  return {
+    workflow: toolName
+      ? needsPortfolioContext ? "hybrid" : "tool"
+      : "rag",
+    intent: toolName === "feature_pricing_quote"
+      ? "freelance_quote"
+      : toolName === "freelance_profile_lookup"
+        ? "freelance_services"
+        : normalizeIntent(String(fallback.intent ?? "general_portfolio")),
+    queryLanguage: normalizeLanguage(String(fallback.queryLanguage ?? "en")),
+    answerLanguage: normalizeLanguage(String(fallback.answerLanguage ?? "en")),
+    needsPortfolioContext,
+    toolName,
+    toolArguments: {},
+    retrievalQueries: needsPortfolioContext ? [message] : [],
+    portfolioAreas: Array.isArray(fallback.portfolioAreas)
+      ? fallback.portfolioAreas as string[]
+      : ["general"],
+    suggestedActions: Array.isArray(fallback.suggestedActions)
+      ? fallback.suggestedActions as Array<{ type: string; target: string; label: string }>
+      : [],
+    promptTokens: 0,
+    completionTokens: 0,
+  };
 }
 
 async function buildToolArguments(
@@ -439,6 +478,53 @@ async function handleBookingTurn(
   };
 }
 
+async function handleDetectedAction(
+  sessionId: string,
+  message: string,
+  detected: ReturnType<typeof detectAgenticIntent>,
+  enabledTools: string[],
+): Promise<ChatResponse | null> {
+  if (detected === null) return null;
+  const toolName = detected.tool === "create_booking"
+    ? "booking"
+    : detected.tool === "send_message"
+      ? "contact"
+      : "guestbook";
+  if (!enabledTools.includes(toolName)) return null;
+  if (detected.tool === "create_booking") {
+    return handleBookingTurn(sessionId, message, null);
+  }
+
+  const response: ChatResponse = {
+    sessionId,
+    message: detected.missingFields.length > 0
+      ? `I can help with that, but I need more information: ${detected.missingFields.join(', ')}`
+      : `Ready to proceed: ${detected.description}. Would you like me to confirm?`,
+    sources: [],
+    citations: [],
+    suggestedActions: [],
+    metadata: {
+      workflow: "agentic",
+      intent: detected.tool,
+      queryLanguage: "en",
+      answerLanguage: "en",
+      retrievalConfidence: 0,
+      abstained: false,
+    },
+  };
+
+  if (detected.missingFields.length === 0) {
+    const actionId = await stageAction(sessionId, detected);
+    response.pendingAction = {
+      actionId,
+      tool: detected.tool,
+      description: detected.description,
+      missingFields: [],
+    };
+  }
+  return response;
+}
+
 export async function chat(
   request: ChatRequest,
   preferredLanguage?: string,
@@ -451,41 +537,16 @@ export async function chat(
     return handleBookingTurn(sessionId, request.message, activeBookingDraft);
   }
 
+  const agentSettings = await resolveAgentConfig();
   const detected = detectAgenticIntent(request.message);
-  if (detected !== null) {
-    if (detected.tool === "create_booking") {
-      return handleBookingTurn(sessionId, request.message, null);
-    }
-
-    const response: ChatResponse = {
+  if (!config.typesafeApiKey && !config.isProduction) {
+    const actionResponse = await handleDetectedAction(
       sessionId,
-      message: detected.missingFields.length > 0
-        ? `I can help with that, but I need more information: ${detected.missingFields.join(', ')}`
-        : `Ready to proceed: ${detected.description}. Would you like me to confirm?`,
-      sources: [],
-      citations: [],
-      suggestedActions: [],
-      metadata: {
-        workflow: "agentic",
-        intent: detected.tool,
-        queryLanguage: "en",
-        answerLanguage: "en",
-        retrievalConfidence: 0,
-        abstained: false,
-      },
-    };
-
-    if (detected.missingFields.length === 0) {
-      const actionId = await stageAction(sessionId, detected);
-      response.pendingAction = {
-        actionId,
-        tool: detected.tool,
-        description: detected.description,
-        missingFields: [],
-      };
-    }
-
-    return response;
+      request.message,
+      detected,
+      agentSettings.enabledTools,
+    );
+    if (actionResponse) return actionResponse;
   }
 
   let history: ChatLogMessage[] = [];
@@ -497,10 +558,105 @@ export async function chat(
 
   const historyText = formatHistory(history, config.chatHistoryLimit);
 
-  let queryPlan: QueryPlan;
-  try {
+  let queryPlan: QueryPlan = queryPlanFromAssessment(request.message, {
+    blocked: false,
+    needsPortfolioSearch: true,
+    wantsProfile: false,
+    wantsQuote: false,
+    wantsBooking: false,
+    wantsContact: false,
+    wantsGuestbook: false,
+  });
+  let jevReady = false;
+  let jevAssessment: JevAssessment | null = null;
+  if (config.typesafeApiKey) {
+    try {
+      const priorUserMessages = history
+        .filter((message) => message.role === "user")
+        .slice(-2)
+        .map((message) => message.content);
+      const assessment = await assessWithJev(request.message, agentSettings, priorUserMessages);
+      jevAssessment = assessment;
+      if (assessment.blocked) {
+        const isIndonesian = normalizeLanguage(preferredLanguage ?? request.message) === "id";
+        return {
+          sessionId,
+          message: isIndonesian
+            ? "Saya tidak bisa membantu dengan permintaan itu. Saya tetap bisa bantu soal profil, proyek, layanan, atau booking call."
+            : "I can’t help with that request. I can still help with the profile, projects, services, or booking a call.",
+          sources: [],
+          citations: [],
+          suggestedActions: [],
+          metadata: {
+            workflow: "guardrail",
+            intent: "blocked",
+            queryLanguage: isIndonesian ? "id" : "en",
+            answerLanguage: isIndonesian ? "id" : "en",
+            retrievalConfidence: 0,
+            abstained: true,
+          },
+        };
+      }
+      if (assessment.wantsBooking) {
+        return handleBookingTurn(sessionId, request.message, null);
+      }
+      if (
+        (assessment.wantsContact && detected?.tool === "send_message") ||
+        (assessment.wantsGuestbook && detected?.tool === "submit_guestbook")
+      ) {
+        const actionResponse = await handleDetectedAction(
+          sessionId,
+          request.message,
+          detected,
+          agentSettings.enabledTools,
+        );
+        if (actionResponse) return actionResponse;
+      }
+      if (!assessment.wantsQuote) {
+        queryPlan = queryPlanFromAssessment(request.message, assessment);
+        jevReady = true;
+      }
+    } catch (error) {
+      logger.warn(`[JEv] Assessment failed: ${String(error)}`);
+      if (config.isProduction) {
+        return {
+          sessionId,
+          message: "The assistant is temporarily unavailable. Please try again shortly or use the contact form.",
+          sources: [],
+          citations: [],
+          suggestedActions: [{ type: "open_page", target: "/contact", label: "Open contact page" }],
+          metadata: {
+            workflow: "guardrail_unavailable",
+            intent: "general_assistance",
+            queryLanguage: "en",
+            answerLanguage: "en",
+            retrievalConfidence: 0,
+            abstained: true,
+          },
+        };
+      }
+    }
+  } else if (config.isProduction) {
+    return {
+      sessionId,
+      message: "The assistant is temporarily unavailable. Please try again shortly or use the contact form.",
+      sources: [],
+      citations: [],
+      suggestedActions: [{ type: "open_page", target: "/contact", label: "Open contact page" }],
+      metadata: {
+        workflow: "guardrail_unavailable",
+        intent: "general_assistance",
+        queryLanguage: "en",
+        answerLanguage: "en",
+        retrievalConfidence: 0,
+        abstained: true,
+      },
+    };
+  }
+
+  if (!jevReady) try {
     const prompt = buildQueryAnalysisPrompt(request.message, historyText, preferredLanguage);
-    const generated = await generateText(prompt, config.chatModel, 0.1);
+    const generated = await generateText(prompt, config.chatModel, 0.1, config.chatProviderTimeoutMs);
     const payload = JSON.parse(generated.text) as Record<string, unknown>;
 
     const retrievalQueries = (
@@ -578,11 +734,37 @@ export async function chat(
     };
   }
 
-  const resolvedToolName = resolveToolName(
+  if (jevAssessment?.wantsQuote) {
+    queryPlan.workflow = jevAssessment.needsPortfolioSearch ? "hybrid" : "tool";
+    queryPlan.intent = "freelance_quote";
+    queryPlan.toolName = "feature_pricing_quote";
+    queryPlan.needsPortfolioContext = jevAssessment.needsPortfolioSearch;
+    queryPlan.retrievalQueries = jevAssessment.needsPortfolioSearch ? [request.message] : [];
+  }
+
+  if (config.typesafeApiKey && !jevReady && !config.isProduction) {
+    const actionResponse = await handleDetectedAction(
+      sessionId,
+      request.message,
+      detected,
+      agentSettings.enabledTools,
+    );
+    if (actionResponse) return actionResponse;
+  }
+
+  let resolvedToolName = resolveToolName(
     queryPlan.intent,
     queryPlan.workflow,
     queryPlan.toolName,
   );
+  if (resolvedToolName && !agentSettings.enabledTools.includes(
+    resolvedToolName as "feature_pricing_quote" | "freelance_profile_lookup",
+  )) {
+    resolvedToolName = null;
+    queryPlan.workflow = "rag";
+    queryPlan.needsPortfolioContext = agentSettings.retrievalEnabled;
+    queryPlan.retrievalQueries = [request.message];
+  }
   const enrichedToolArgs = await buildToolArguments(resolvedToolName, queryPlan.toolArguments);
 
   let toolResult:
@@ -619,7 +801,7 @@ export async function chat(
     }
     let queryEmbeddings: Array<number[] | undefined>;
     try {
-      queryEmbeddings = await embedTexts(retrievalQueries);
+      queryEmbeddings = await embedTexts(retrievalQueries, config.chatEmbeddingTimeoutMs);
     } catch (err) {
       if (err instanceof RagServiceError) throw err;
       throw new RagServiceError(
@@ -635,7 +817,7 @@ export async function chat(
           ? repository.searchChunksHybrid(
               queryEmbedding,
               retrievalQueries[index]!,
-              config.retrievalLimit,
+              agentSettings.retrievalLimit,
               ["public"],
             )
           : Promise.resolve([]),
@@ -651,7 +833,7 @@ export async function chat(
     }
   }
 
-  retrievedChunks = retrievedChunks.slice(0, config.retrievalLimit);
+  retrievedChunks = retrievedChunks.slice(0, agentSettings.retrievalLimit);
   const sources = [...new Set(retrievedChunks.map((c) => c.source))];
   const citations = buildCitations(retrievedChunks);
   const citationActionCandidates = buildCitationActionCandidates(retrievedChunks);
@@ -723,7 +905,7 @@ export async function chat(
       preferredLanguage,
       queryPlan.needsPortfolioContext,
     );
-    const generated = await generateText(prompt, config.chatModel, 0.2);
+    const generated = await generateText(prompt, config.chatModel, 0.2, config.chatProviderTimeoutMs);
     finalText = generated.text;
     tokens = {
       analysisPrompt: queryPlan.promptTokens,
@@ -735,6 +917,25 @@ export async function chat(
 
   if (!abstained) {
     finalSuggestedActions = rankSuggestedActions(suggestedActionCandidates, finalText);
+  }
+
+  if (config.typesafeApiKey && agentSettings.outputGuardrailEnabled) {
+    try {
+      if (await isOutputUnsafe(finalText, agentSettings)) {
+        abstained = true;
+        finalText = queryPlan.answerLanguage === "id"
+          ? "Saya belum bisa memberikan jawaban yang cukup aman dan terverifikasi. Coba tanyakan hal yang lebih spesifik tentang profil, proyek, atau layanan."
+          : "I can’t provide a sufficiently safe, verified answer yet. Try a more specific question about the profile, projects, or services.";
+        finalSuggestedActions = [];
+      }
+    } catch (error) {
+      logger.warn(`[JEv] Output review failed: ${String(error)}`);
+      if (config.isProduction) {
+        abstained = true;
+        finalText = "The assistant is temporarily unavailable. Please try again shortly or use the contact form.";
+        finalSuggestedActions = [{ type: "open_page", target: "/contact", label: "Open contact page" }];
+      }
+    }
   }
 
   const durationMs = Math.round(performance.now() - startedAt);

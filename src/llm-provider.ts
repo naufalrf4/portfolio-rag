@@ -24,17 +24,17 @@ export interface GenerateResult {
 }
 
 export interface LlmClient {
-  generate(prompt: string, temperature?: number): Promise<GenerateResult>;
-  embed(texts: string[]): Promise<number[][]>;
+  generate(prompt: string, temperature?: number, timeoutMs?: number): Promise<GenerateResult>;
+  embed(texts: string[], timeoutMs?: number): Promise<number[][]>;
 }
 
 class OpenAiCompatibleClient implements LlmClient {
   constructor(private readonly config: LlmSlotConfig) {}
 
-  async generate(prompt: string, temperature = 0.2): Promise<GenerateResult> {
+  async generate(prompt: string, temperature = 0.2, timeoutMs = 30_000): Promise<GenerateResult> {
     const url = `${this.config.baseUrl.replace(/\/$/, "")}/v1/chat/completions`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -86,13 +86,13 @@ class OpenAiCompatibleClient implements LlmClient {
     }
   }
 
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[], timeoutMs = 60_000): Promise<number[][]> {
     if (texts.length === 0) return [];
     const url = `${this.config.baseUrl.replace(/\/$/, "")}/v1/embeddings`;
     const all: number[][] = [];
     const batchSize = 32;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 60_000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       for (let i = 0; i < texts.length; i += batchSize) {
         const batch = texts.slice(i, i + batchSize);
@@ -157,13 +157,13 @@ class GeminiClient implements LlmClient {
     return "https://generativelanguage.googleapis.com/v1beta";
   }
 
-  async generate(prompt: string, temperature = 0.2): Promise<GenerateResult> {
+  async generate(prompt: string, temperature = 0.2, timeoutMs = 30_000): Promise<GenerateResult> {
     const modelId = this.config.model.startsWith("models/")
       ? this.config.model
       : `models/${this.config.model}`;
     const url = `${this.effectiveBaseUrl}/${modelId}:generateContent?key=${encodeURIComponent(this.config.apiKey)}`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -217,7 +217,7 @@ class GeminiClient implements LlmClient {
     }
   }
 
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[], timeoutMs = 60_000): Promise<number[][]> {
     if (texts.length === 0) return [];
     const modelId = this.config.model.startsWith("models/")
       ? this.config.model
@@ -225,7 +225,7 @@ class GeminiClient implements LlmClient {
     const all: number[][] = [];
     const batchSize = 32;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 60_000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       for (let i = 0; i < texts.length; i += batchSize) {
         const batch = texts.slice(i, i + batchSize);
@@ -298,16 +298,16 @@ export class LlmProvider {
     this.embedding = createLlmClient(config.embedding);
   }
 
-  async generate(prompt: string, temperature = 0.2): Promise<GenerateResult> {
+  async generate(prompt: string, temperature = 0.2, timeoutMs = 30_000): Promise<GenerateResult> {
     try {
-      return await this.main.generate(prompt, temperature);
+      return await this.main.generate(prompt, temperature, timeoutMs);
     } catch (mainErr) {
       if (!this.fallback) throw mainErr;
       logger.warn(
         `[LLM] Main provider failed (${String(mainErr)}), falling back.`,
       );
       try {
-        return await this.fallback.generate(prompt, temperature);
+        return await this.fallback.generate(prompt, temperature, timeoutMs);
       } catch (fallbackErr) {
         if (fallbackErr instanceof Error) {
           (fallbackErr as Error & { cause?: unknown }).cause = mainErr;
@@ -320,7 +320,7 @@ export class LlmProvider {
     }
   }
 
-  async embed(texts: string[]): Promise<number[][]> {
-    return this.embedding.embed(texts);
+  async embed(texts: string[], timeoutMs = 60_000): Promise<number[][]> {
+    return this.embedding.embed(texts, timeoutMs);
   }
 }

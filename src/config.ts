@@ -37,6 +37,11 @@ export const config = {
   openaiApiKey: env("OPENAI_API_KEY", ""),
   embeddingModel: env("EMBEDDING_MODEL", "text-embedding-3-small"),
   chatModel: env("CHAT_MODEL", "gpt-4o-mini"),
+  chatProviderTimeoutMs: envInt("CHAT_PROVIDER_TIMEOUT_MS", 15_000),
+  chatEmbeddingTimeoutMs: envInt("CHAT_EMBEDDING_TIMEOUT_MS", 15_000),
+  typesafeApiKey: env("TYPESAFE_API_KEY", ""),
+  typesafeModel: env("TYPESAFE_MODEL", "jev-latest"),
+  typesafeTimeoutMs: envInt("TYPESAFE_TIMEOUT_MS", 4000),
   adminApiTimeoutMs: envInt("ADMIN_API_TIMEOUT_MS", 5000),
 
   corsOrigins: env("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
