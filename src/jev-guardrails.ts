@@ -24,12 +24,12 @@ export function readNoulProbability(answers: Record<string, unknown>, name: stri
   return typeof value === "number" && value >= 0 && value <= 1 ? value : 0;
 }
 
-async function queryJev(model: string, state: string, questions: Record<string, unknown>) {
+async function queryJev(apiKey: string, model: string, state: string, questions: Record<string, unknown>) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const response = await fetch("https://api.typesafe.ai/v1/systemone", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${config.typesafeApiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ model, state, questions }),
@@ -48,10 +48,11 @@ async function queryJev(model: string, state: string, questions: Record<string, 
 export async function assessWithJev(
   message: string,
   settings: AgentConfig,
+  apiKey: string,
   priorUserMessages: string[] = [],
 ): Promise<JevAssessment> {
-  if (!config.typesafeApiKey) {
-    throw new Error("TYPESAFE_API_KEY is not configured");
+  if (!apiKey) {
+    throw new Error("JEv API key is not configured");
   }
 
   const state = redactDirectIdentifiers(
@@ -59,7 +60,7 @@ export async function assessWithJev(
   ).slice(0, 2000);
   const instructions = settings.routingInstructions;
   const safety = settings.inputSafetyInstructions;
-  const payload = await queryJev(settings.jevModel || config.typesafeModel, state, {
+  const payload = await queryJev(apiKey, settings.jevModel || config.typesafeModel, state, {
         blocked: {
           type: "noul",
           instructions: safety,
@@ -116,9 +117,11 @@ export async function assessWithJev(
 export async function isOutputUnsafe(
   answer: string,
   settings: AgentConfig,
+  apiKey: string,
 ): Promise<boolean> {
-  if (!config.typesafeApiKey || !settings.outputGuardrailEnabled) return false;
+  if (!apiKey || !settings.outputGuardrailEnabled) return false;
   const payload = await queryJev(
+    apiKey,
     settings.jevModel || config.typesafeModel,
     redactDirectIdentifiers(answer).slice(0, 4000),
     {

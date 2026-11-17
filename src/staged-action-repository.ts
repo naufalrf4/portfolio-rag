@@ -93,6 +93,17 @@ export async function consumeAction(
   };
 }
 
+export async function discardAction(actionId: string, sessionId: string): Promise<void> {
+  await sql`
+    UPDATE rag.staged_actions
+    SET consumed_at = CURRENT_TIMESTAMP
+    WHERE id = ${actionId}
+      AND session_id = ${sessionId}
+      AND consumed_at IS NULL
+      AND expires_at > CURRENT_TIMESTAMP
+  `;
+}
+
 export async function deleteExpiredActions(): Promise<number> {
   const rows = await sql`
     DELETE FROM rag.staged_actions

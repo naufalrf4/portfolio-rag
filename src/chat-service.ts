@@ -2,7 +2,7 @@ import { logger } from "./lib/logger";
 import * as adminClient from "./admin-client";
 import { config } from "./config";
 import { assessWithJev, isOutputUnsafe, type JevAssessment } from "./jev-guardrails";
-import { resolveAgentConfig } from "./llm-config-service";
+import { resolveAgentConfig, resolveJevApiKey } from "./llm-config-service";
 import { embedTexts, generateText } from "./embedding";
 import { RagServiceError } from "./errors";
 import {
@@ -19,6 +19,7 @@ import * as repository from "./repository";
 import {
   stageAction,
   findActiveAction,
+  discardAction,
   updateStagedAction,
   type StagedAction,
 } from "./staged-action-repository";
@@ -532,14 +533,36 @@ export async function chat(
   const startedAt = performance.now();
   const sessionId = request.sessionId ?? crypto.randomUUID();
 
+  const [agentSettings, jevApiKey] = await Promise.all([
+    resolveAgentConfig(),
+    resolveJevApiKey(),
+  ]);
+
   const activeBookingDraft = await findActiveAction(sessionId, "create_booking");
   if (activeBookingDraft !== null) {
+    if (!agentSettings.enabledTools.includes("booking")) {
+      await discardAction(activeBookingDraft.id, sessionId);
+      return {
+        sessionId,
+        message: "Call booking is currently unavailable. The saved booking draft was discarded.",
+        sources: [],
+        citations: [],
+        suggestedActions: [],
+        metadata: {
+          workflow: "tool_disabled",
+          intent: "create_booking",
+          queryLanguage: "en",
+          answerLanguage: "en",
+          retrievalConfidence: 0,
+          abstained: true,
+        },
+      };
+    }
     return handleBookingTurn(sessionId, request.message, activeBookingDraft);
   }
 
-  const agentSettings = await resolveAgentConfig();
   const detected = detectAgenticIntent(request.message);
-  if (!config.typesafeApiKey && !config.isProduction) {
+  if (!jevApiKey && !config.isProduction) {
     const actionResponse = await handleDetectedAction(
       sessionId,
       request.message,
@@ -569,13 +592,13 @@ export async function chat(
   });
   let jevReady = false;
   let jevAssessment: JevAssessment | null = null;
-  if (config.typesafeApiKey) {
+  if (jevApiKey) {
     try {
       const priorUserMessages = history
         .filter((message) => message.role === "user")
         .slice(-2)
         .map((message) => message.content);
-      const assessment = await assessWithJev(request.message, agentSettings, priorUserMessages);
+      const assessment = await assessWithJev(request.message, agentSettings, jevApiKey, priorUserMessages);
       jevAssessment = assessment;
       if (assessment.blocked) {
         const isIndonesian = normalizeLanguage(preferredLanguage ?? request.message) === "id";
@@ -742,7 +765,7 @@ export async function chat(
     queryPlan.retrievalQueries = jevAssessment.needsPortfolioSearch ? [request.message] : [];
   }
 
-  if (config.typesafeApiKey && !jevReady && !config.isProduction) {
+  if (jevApiKey && !jevReady && !config.isProduction) {
     const actionResponse = await handleDetectedAction(
       sessionId,
       request.message,
@@ -919,9 +942,9 @@ export async function chat(
     finalSuggestedActions = rankSuggestedActions(suggestedActionCandidates, finalText);
   }
 
-  if (config.typesafeApiKey && agentSettings.outputGuardrailEnabled) {
+  if (jevApiKey && agentSettings.outputGuardrailEnabled) {
     try {
-      if (await isOutputUnsafe(finalText, agentSettings)) {
+      if (await isOutputUnsafe(finalText, agentSettings, jevApiKey)) {
         abstained = true;
         finalText = queryPlan.answerLanguage === "id"
           ? "Saya belum bisa memberikan jawaban yang cukup aman dan terverifikasi. Coba tanyakan hal yang lebih spesifik tentang profil, proyek, atau layanan."

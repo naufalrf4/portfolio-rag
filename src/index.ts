@@ -10,6 +10,7 @@ import { ingest } from "./ingest-service";
 import { RagServiceError } from "./errors";
 import { executeSubmitGuestbook, executeSendMessage, executeCreateBooking } from "./agentic-tools";
 import { checkRateLimit, getRateLimitHeaders } from "./rate-limiter";
+import { fetchLlmConfigFromAdmin } from "./llm-config-service";
 
 const app = new Hono();
 
@@ -225,6 +226,22 @@ app.post("/chat/confirm", async (c) => {
     throw new RagServiceError(
       "This action is no longer available. Please ask again.",
       "STAGED_ACTION_UNAVAILABLE",
+      409,
+    );
+  }
+
+  const llmConfig = await fetchLlmConfigFromAdmin();
+  const toolName = staged.tool === "create_booking"
+    ? "booking"
+    : staged.tool === "send_message"
+      ? "contact"
+      : staged.tool === "submit_guestbook"
+        ? "guestbook"
+        : null;
+  if (!toolName || !llmConfig.agentConfig?.enabledTools.includes(toolName)) {
+    throw new RagServiceError(
+      "This action is unavailable because its tool has been turned off.",
+      "TOOL_DISABLED",
       409,
     );
   }
