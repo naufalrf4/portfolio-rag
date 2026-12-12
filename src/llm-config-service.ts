@@ -1,3 +1,4 @@
+import { isSuccessEnvelope } from "@naufalrf/http";
 import { logger } from "./lib/logger";
 import { config } from "./config";
 import { RagServiceError } from "./errors";
@@ -135,6 +136,24 @@ export async function fetchLlmConfigFromAdmin(): Promise<AdminLlmConfigResponse>
   }
 }
 
+export function readAdminLlmConfig(payload: unknown): AdminLlmConfigResponse {
+  if (isSuccessEnvelope<AdminLlmConfigResponse | null>(payload)) {
+    if (payload.data === null) {
+      throw new RagServiceError(
+        "Admin LLM config is not available.",
+        "ADMIN_LLM_CONFIG_NOT_FOUND",
+        502,
+      );
+    }
+    if (payload.data?.main && payload.data.embedding) return payload.data;
+  }
+  throw new RagServiceError(
+    "Invalid Admin LLM config response.",
+    "ADMIN_LLM_CONFIG_ERROR",
+    502,
+  );
+}
+
 async function doFetchLlmConfigFromAdmin(
   now: number,
 ): Promise<AdminLlmConfigResponse> {
@@ -152,8 +171,6 @@ async function doFetchLlmConfigFromAdmin(
       signal: controller.signal,
     });
 
-    const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-
     if (!res.ok) {
       throw new RagServiceError(
         `Admin LLM config request failed: ${res.status}`,
@@ -162,18 +179,7 @@ async function doFetchLlmConfigFromAdmin(
       );
     }
 
-    const data = (payload.data ?? payload) as AdminLlmConfigResponse | null;
-
-    if (!data || !data.main) {
-      cached = null as never;
-      cacheTime = 0;
-      throw new RagServiceError(
-        "Admin LLM config is not available.",
-        "ADMIN_LLM_CONFIG_NOT_FOUND",
-        502,
-      );
-    }
-
+    const data = readAdminLlmConfig(await res.json().catch(() => null));
     cached = data;
     cacheTime = now;
     return data;

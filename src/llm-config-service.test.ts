@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   DEFAULT_AGENT_CONFIG,
   resolveAgentConfig,
+  readAdminLlmConfig,
   type AgentConfig,
 } from "./llm-config-service";
 import { RagServiceError } from "./errors";
@@ -22,8 +23,21 @@ function adminResponse(agentConfig: unknown) {
 }
 
 describe("resolveAgentConfig", () => {
+  it("only treats an explicit successful null response as first-time setup", async () => {
+    for (const payload of [{}, { success: true, data: {} }, { success: false, data: null }]) {
+      await expect(resolveAgentConfig(async () => readAdminLlmConfig(payload), true))
+        .rejects.toMatchObject({ code: "ADMIN_LLM_CONFIG_ERROR" });
+    }
+    expect(await resolveAgentConfig(
+      async () => readAdminLlmConfig({ success: true, data: null }), true,
+    )).toEqual(DEFAULT_AGENT_CONFIG);
+  });
+
   it("keeps Admin tool restrictions when loading a valid saved configuration", async () => {
-    const result = await resolveAgentConfig(async () => adminResponse(disabledBookingConfig), true);
+    const result = await resolveAgentConfig(
+      async () => readAdminLlmConfig({ success: true, data: adminResponse(disabledBookingConfig) }),
+      true,
+    );
 
     expect(result.enabledTools).not.toContain("booking");
   });
