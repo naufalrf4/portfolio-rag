@@ -68,6 +68,39 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   retrievalLimit: 5,
 };
 
+const VALID_AGENT_TOOLS = new Set<AgentConfig["enabledTools"][number]>([
+  "portfolio_search",
+  "freelance_profile_lookup",
+  "feature_pricing_quote",
+  "booking",
+  "contact",
+  "guestbook",
+]);
+
+function isAgentConfig(value: unknown): value is AgentConfig {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.jevModel === "string" && candidate.jevModel.trim().length > 0 &&
+    typeof candidate.routingInstructions === "string" && candidate.routingInstructions.trim().length > 0 &&
+    typeof candidate.inputSafetyInstructions === "string" && candidate.inputSafetyInstructions.trim().length > 0 &&
+    typeof candidate.outputSafetyInstructions === "string" && candidate.outputSafetyInstructions.trim().length > 0 &&
+    typeof candidate.outputGuardrailEnabled === "boolean" &&
+    typeof candidate.confidenceThreshold === "number" &&
+    candidate.confidenceThreshold >= 0.5 &&
+    candidate.confidenceThreshold <= 0.99 &&
+    Array.isArray(candidate.enabledTools) &&
+    candidate.enabledTools.every(
+      (tool): tool is AgentConfig["enabledTools"][number] =>
+        typeof tool === "string" && VALID_AGENT_TOOLS.has(tool as AgentConfig["enabledTools"][number]),
+    ) &&
+    typeof candidate.retrievalEnabled === "boolean" &&
+    Number.isInteger(candidate.retrievalLimit) &&
+    Number(candidate.retrievalLimit) >= 1 &&
+    Number(candidate.retrievalLimit) <= 10
+  );
+}
+
 let cached: AdminLlmConfigResponse | null = null;
 let cacheTime = 0;
 const CACHE_TTL_MS = 10_000;
@@ -193,31 +226,35 @@ export async function resolveLlmConfig(): Promise<FullLlmConfig> {
   }
 }
 
-export async function resolveAgentConfig(): Promise<AgentConfig> {
+export async function resolveAgentConfig(
+  loadAdminConfig: () => Promise<AdminLlmConfigResponse> = fetchLlmConfigFromAdmin,
+  isProduction = config.isProduction,
+): Promise<AgentConfig> {
   try {
-    const admin = await fetchLlmConfigFromAdmin();
+    const admin = await loadAdminConfig();
     const value = admin.agentConfig;
-    if (
-      value &&
-      typeof value.jevModel === "string" &&
-      typeof value.routingInstructions === "string" &&
-      typeof value.inputSafetyInstructions === "string" &&
-      typeof value.outputSafetyInstructions === "string" &&
-      typeof value.outputGuardrailEnabled === "boolean" &&
-      typeof value.confidenceThreshold === "number" &&
-      value.confidenceThreshold >= 0.5 &&
-      value.confidenceThreshold <= 0.99 &&
-      Array.isArray(value.enabledTools) &&
-      typeof value.retrievalEnabled === "boolean" &&
-      Number.isInteger(value.retrievalLimit) &&
-      value.retrievalLimit >= 1 &&
-      value.retrievalLimit <= 10
-    ) {
+    if (isAgentConfig(value)) {
       return upgradeLegacyAgentConfig(value);
+    }
+
+    if (isProduction) {
+      throw new RagServiceError(
+        "Admin returned an invalid agent configuration.",
+        "ADMIN_AGENT_CONFIG_INVALID",
+        502,
+      );
     }
     return DEFAULT_AGENT_CONFIG;
   } catch (err) {
-    logger.warn(`[Agent Config] Admin API unavailable (${String(err)}), using defaults.`);
+    logger.warn(`[Agent Config] Admin configuration could not be used: ${String(err)}.`);
+    if (isProduction && !(err instanceof RagServiceError && err.code === "ADMIN_LLM_CONFIG_NOT_FOUND")) {
+      if (err instanceof RagServiceError) throw err;
+      throw new RagServiceError(
+        "Admin agent configuration is unavailable.",
+        "ADMIN_LLM_CONFIG_UNAVAILABLE",
+        503,
+      );
+    }
     return DEFAULT_AGENT_CONFIG;
   }
 }
