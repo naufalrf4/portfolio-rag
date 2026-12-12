@@ -1,4 +1,5 @@
 import { sql } from "./db";
+import type { Sql } from "./db";
 import type { ChunkWritePayload, RetrievedChunk } from "./types";
 
 function formatEmbedding(values: number[]): string {
@@ -99,26 +100,33 @@ interface DocRow {
   updated_at: string;
 }
 
-export async function upsertDocument(params: {
-  sourceType: string;
-  sourceRef: string;
-  title: string;
-  visibility: string;
-  sensitivity: string;
-  storageKey: string | null;
-  mimeType: string | null;
-  tags: string[];
-  metadata: Record<string, unknown>;
-  contentHash: string | null;
-  contentExcerpt: string | null;
-}): Promise<DocRow> {
-  const existing = await sql<DocRow[]>`
-    SELECT id FROM rag.documents
-    WHERE source_type = ${params.sourceType} AND source_ref = ${params.sourceRef}
-  `;
+export async function replaceDocument(
+  params: {
+    sourceType: string;
+    sourceRef: string;
+    title: string;
+    visibility: string;
+    sensitivity: string;
+    storageKey: string | null;
+    mimeType: string | null;
+    tags: string[];
+    metadata: Record<string, unknown>;
+    contentHash: string | null;
+    contentExcerpt: string | null;
+    chunks: ChunkWritePayload[];
+  },
+  database: Sql = sql,
+): Promise<DocRow> {
+  for (const chunk of params.chunks) {
+    if (chunk.embedding.length === 0) {
+      throw new Error(
+        `replaceDocument: chunk ${chunk.chunkIndex} for ${params.sourceType}:${params.sourceRef} has an empty embedding`,
+      );
+    }
+  }
 
-  if (existing.length === 0) {
-    const rows = await sql<DocRow[]>`
+  return database.begin(async (tx) => {
+    const rows = await tx<DocRow[]>`
       INSERT INTO rag.documents (
         source_type, source_ref, title, visibility, sensitivity,
         storage_key, mime_type, tags, metadata, content_hash, content_excerpt, status
@@ -126,76 +134,62 @@ export async function upsertDocument(params: {
         ${params.sourceType}, ${params.sourceRef}, ${params.title},
         ${params.visibility}, ${params.sensitivity},
         ${params.storageKey}, ${params.mimeType},
-        ${sql.json(params.tags)}, ${sql.json(params.metadata as Record<string, string | number | boolean | null>)},
+        ${database.json(params.tags)}, ${database.json(
+          params.metadata as Record<string, string | number | boolean | null>,
+        )},
         ${params.contentHash}, ${params.contentExcerpt}, 'ready'
-      ) RETURNING *
+      )
+      ON CONFLICT (source_type, source_ref) DO UPDATE SET
+        title = EXCLUDED.title,
+        visibility = EXCLUDED.visibility,
+        sensitivity = EXCLUDED.sensitivity,
+        storage_key = EXCLUDED.storage_key,
+        mime_type = EXCLUDED.mime_type,
+        tags = EXCLUDED.tags,
+        metadata = EXCLUDED.metadata,
+        content_hash = EXCLUDED.content_hash,
+        content_excerpt = EXCLUDED.content_excerpt,
+        updated_at = now()
+      RETURNING *
     `;
-    return rows[0]!;
-  }
+    const document = rows[0]!;
+    await tx`DELETE FROM rag.chunks WHERE document_id = ${document.id}`;
 
-  const docId = existing[0]!.id;
-  const rows = await sql<DocRow[]>`
-    UPDATE rag.documents SET
-      title = ${params.title},
-      visibility = ${params.visibility},
-      sensitivity = ${params.sensitivity},
-      storage_key = ${params.storageKey},
-      mime_type = ${params.mimeType},
-      tags = ${sql.json(params.tags)},
-      metadata = ${sql.json(params.metadata as Record<string, string | number | boolean | null>)},
-      content_hash = ${params.contentHash},
-      content_excerpt = ${params.contentExcerpt},
-      updated_at = now()
-    WHERE id = ${docId}
-    RETURNING *
-  `;
-  return rows[0]!;
-}
-
-export async function replaceChunks(
-  documentId: string,
-  chunks: ChunkWritePayload[],
-): Promise<void> {
-  await sql`DELETE FROM rag.chunks WHERE document_id = ${documentId}`;
-
-  for (const chunk of chunks) {
-    if (chunk.embedding.length === 0) {
-      throw new Error(
-        `replaceChunks: chunk ${chunk.chunkIndex} for document ${documentId} has an empty embedding`,
+    for (const chunk of params.chunks) {
+      const embStr = formatEmbedding(chunk.embedding);
+      const metadataValue = asJsonValue(chunk.metadata);
+      await tx.unsafe(
+        `INSERT INTO rag.chunks (
+          id, document_id, chunk_index, source_type, source_ref,
+          visibility, content, contextual_content, token_count, checksum, metadata, embedding, created_at
+        ) VALUES (
+          gen_random_uuid(), $1, $2,
+          $3, $4, $5,
+          $6, $7, $8,
+          $9, $10::jsonb, $11::vector, now()
+        )`,
+        [
+          document.id,
+          chunk.chunkIndex,
+          chunk.sourceType,
+          chunk.sourceRef,
+          chunk.visibility,
+          chunk.content,
+          chunk.content,
+          chunk.tokenCount,
+          chunk.checksum,
+          metadataValue,
+          embStr,
+        ],
       );
     }
-    const embStr = formatEmbedding(chunk.embedding);
-    const metadataValue = asJsonValue(chunk.metadata);
-    await sql.unsafe(
-      `INSERT INTO rag.chunks (
-        id, document_id, chunk_index, source_type, source_ref,
-        visibility, content, contextual_content, token_count, checksum, metadata, embedding, created_at
-      ) VALUES (
-        gen_random_uuid(), $1, $2,
-        $3, $4, $5,
-        $6, $7, $8,
-        $9, $10::jsonb, $11::vector, now()
-      )`,
-      [
-        documentId,
-        chunk.chunkIndex,
-        chunk.sourceType,
-        chunk.sourceRef,
-        chunk.visibility,
-        chunk.content,
-        chunk.content,
-        chunk.tokenCount,
-        chunk.checksum,
-        metadataValue,
-        embStr,
-      ],
-    );
-  }
 
-  await sql`
-    UPDATE rag.documents SET status = 'ready', last_ingested_at = now()
-    WHERE id = ${documentId}
-  `;
+    await tx`
+      UPDATE rag.documents SET status = 'ready', last_ingested_at = now()
+      WHERE id = ${document.id}
+    `;
+    return document;
+  });
 }
 
 export async function createIngestionRun(

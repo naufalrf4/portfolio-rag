@@ -136,23 +136,6 @@ async function ingestTextDocument(params: {
     );
   const excerpt = text.slice(0, 500).trim();
 
-  const document = await repository.upsertDocument({
-    sourceType,
-    sourceRef,
-    title,
-    visibility,
-    sensitivity,
-    storageKey,
-    mimeType,
-    tags,
-    metadata: {
-      ...buildSourceMetadata(sourceType, sourceRef, title),
-      ...extraMetadata,
-    },
-    contentHash,
-    contentExcerpt: excerpt,
-  });
-
   const chunkRows: ChunkWritePayload[] = [];
   for (let i = 0; i < rawChunks.length; i++) {
     const rawChunk = rawChunks[i]!;
@@ -180,7 +163,23 @@ async function ingestTextDocument(params: {
     });
   }
 
-  await repository.replaceChunks(document.id, chunkRows);
+  await repository.replaceDocument({
+    sourceType,
+    sourceRef,
+    title,
+    visibility,
+    sensitivity,
+    storageKey,
+    mimeType,
+    tags,
+    metadata: {
+      ...buildSourceMetadata(sourceType, sourceRef, title),
+      ...extraMetadata,
+    },
+    contentHash,
+    contentExcerpt: excerpt,
+    chunks: chunkRows,
+  });
 
   return { chunksWritten: chunkRows.length, source };
 }
