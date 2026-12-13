@@ -52,6 +52,9 @@ describe("resolveLlmConfig", () => {
     });
     expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toContain('["ADMIN_LLM_CONFIG_ERROR","fixture","fixture"]');
+    const logs = result.stdout.toString() + result.stderr.toString();
+    expect(logs).toContain("Invalid Admin LLM config response.");
+    expect(logs).toContain("Admin LLM config is not available.");
   });
 });
 

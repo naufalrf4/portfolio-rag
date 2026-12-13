@@ -252,7 +252,10 @@ export async function resolveLlmConfig(
     return result;
   } catch (err) {
     checkFallback(err, isProduction);
-    logger.warn("[LLM Config] Using environment settings for local development or first-time setup.");
+    logger.warn("[LLM Config] Using environment settings for local development or first-time setup.", {
+      reason: err instanceof Error ? err.message : String(err),
+      code: err instanceof RagServiceError ? err.code : "ADMIN_LLM_CONFIG_UNAVAILABLE",
+    });
     return buildEnvFallbackConfig();
   }
 }
