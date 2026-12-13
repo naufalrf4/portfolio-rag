@@ -95,6 +95,7 @@ async function ingestTextDocument(params: {
   storageKey: string | null;
   tags: string[];
   extraMetadata: Record<string, unknown>;
+  sourceRevision?: string | undefined;
 }): Promise<{ chunksWritten: number; source: string }> {
   const {
     sourceType,
@@ -107,6 +108,7 @@ async function ingestTextDocument(params: {
     storageKey,
     tags,
     extraMetadata,
+    sourceRevision,
   } = params;
 
   if (!text.trim()) {
@@ -163,7 +165,7 @@ async function ingestTextDocument(params: {
     });
   }
 
-  await repository.replaceDocument({
+  const saved = await repository.replaceDocument({
     sourceType,
     sourceRef,
     title,
@@ -178,15 +180,17 @@ async function ingestTextDocument(params: {
     },
     contentHash,
     contentExcerpt: excerpt,
+    sourceRevision,
     chunks: chunkRows,
   });
 
-  return { chunksWritten: chunkRows.length, source };
+  return { chunksWritten: saved ? chunkRows.length : 0, source };
 }
 
 async function ingestKnowledgeDoc(
   doc: { id: string; filename: string; content: string; indexed: boolean },
   runId: string,
+  sourceRevision?: string | undefined,
 ): Promise<{ chunksWritten: number; source: string }> {
   const result = await ingestTextDocument({
     sourceType: "knowledge",
@@ -199,6 +203,7 @@ async function ingestKnowledgeDoc(
     storageKey: null,
     tags: ["knowledge"],
     extraMetadata: { origin: "knowledge-doc", run_id: runId },
+    sourceRevision,
   });
   await adminClient.markKnowledgeDocIndexed(doc.id);
   return result;
@@ -215,6 +220,7 @@ async function ingestProject(
     contexts?: Array<{ title: string; content: string }>;
   },
   runId: string,
+  sourceRevision?: string | undefined,
 ): Promise<{ chunksWritten: number; source: string }> {
   const sections: string[] = [
     `# ${project.title}`,
@@ -247,12 +253,14 @@ async function ingestProject(
     storageKey: null,
     tags: ["project"],
     extraMetadata: { origin: "project-export", run_id: runId },
+    sourceRevision,
   });
 }
 
 async function ingestAbout(
   export_: ContentExport,
   runId: string,
+  sourceRevision?: string | undefined,
 ): Promise<{ chunksWritten: number; source: string }> {
   const about = export_.aboutMe;
   const experienceLines = about.experience.map((item) => {
@@ -285,6 +293,7 @@ async function ingestAbout(
     storageKey: null,
     tags: ["about"],
     extraMetadata: { origin: "about-export", run_id: runId },
+    sourceRevision,
   });
 }
 
@@ -300,6 +309,7 @@ async function ingestBlog(
     visible: boolean;
   },
   runId: string,
+  sourceRevision?: string | undefined,
 ): Promise<{ chunksWritten: number; source: string }> {
   const sections: string[] = [
     `# ${blog.title}`,
@@ -328,14 +338,44 @@ ${blog.description.trim()}` : "",
       route: blog.url,
       route_label: `Read: ${blog.title}`,
     },
+    sourceRevision,
   });
 }
 
 export async function ingest(request: IngestRequest): Promise<IngestResponse> {
-  const run = await repository.createIngestionRun(request.type, request as unknown as Record<string, unknown>);
+  const run = await repository.createIngestionRun(
+    request.type,
+    request as unknown as Record<string, unknown>,
+    request.idempotencyKey,
+  );
+  if (!run.created) {
+    if (run.status === 'completed' || run.status === 'partial') {
+      return { success: true, chunksIngested: 0, source: request.documentId ?? request.type };
+    }
+    if (run.status !== 'failed') {
+      throw new RagServiceError('An ingestion with this idempotency key is still running.', 'INGEST_IN_PROGRESS', 409);
+    }
+  }
   const runId = run.id;
 
   try {
+    if (request.type === "delete") {
+      if (!request.documentId || !request.sourceType || !request.sourceRevision) {
+        throw new RagServiceError(
+          "documentId, sourceType, and sourceRevision are required for deletion.",
+          "INGEST_REQUEST_INVALID",
+          400,
+        );
+      }
+      await repository.removeDocument({
+        sourceType: request.sourceType,
+        sourceRef: request.documentId,
+        sourceRevision: request.sourceRevision,
+      });
+      await repository.updateIngestionRun(runId, { status: "completed", chunksWritten: 0 });
+      return { success: true, chunksIngested: 0, source: `${request.sourceType}:${request.documentId}` };
+    }
+
     if (request.type === "knowledge") {
       if (!request.documentId) {
         throw new RagServiceError(
@@ -345,7 +385,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
         );
       }
       const doc = await adminClient.getKnowledgeDocById(request.documentId);
-      const result = await ingestKnowledgeDoc(doc, runId);
+      const result = await ingestKnowledgeDoc(doc, runId, request.sourceRevision);
       await repository.updateIngestionRun(runId, {
         status: "completed",
         chunksWritten: result.chunksWritten,
@@ -370,7 +410,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
           400,
         );
       }
-      const result = await ingestProject(project, runId);
+      const result = await ingestProject(project, runId, request.sourceRevision);
       await repository.updateIngestionRun(runId, {
         status: "completed",
         chunksWritten: result.chunksWritten,
@@ -380,7 +420,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
 
     if (request.type === "about") {
       const export_ = await adminClient.getContentExport();
-      const result = await ingestAbout(export_, runId);
+      const result = await ingestAbout(export_, runId, request.sourceRevision);
       await repository.updateIngestionRun(runId, {
         status: "completed",
         chunksWritten: result.chunksWritten,
@@ -405,7 +445,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
           400,
         );
       }
-      const result = await ingestBlog(blog, runId);
+      const result = await ingestBlog(blog, runId, request.sourceRevision);
       await repository.updateIngestionRun(runId, {
         status: "completed",
         chunksWritten: result.chunksWritten,

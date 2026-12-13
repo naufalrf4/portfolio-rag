@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import postgres from "postgres";
-import { replaceDocument } from "./repository";
+import { createIngestionRun, removeDocument, replaceDocument, updateIngestionRun } from "./repository";
 import type { ChunkWritePayload } from "./types";
 
 const testDatabaseUrl = process.env.RAG_REPOSITORY_TEST_DATABASE_URL;
 let testSql: ReturnType<typeof postgres> | null = null;
+const ingestionRunIds: string[] = [];
 
 if (testDatabaseUrl) {
   const url = new URL(testDatabaseUrl);
@@ -20,6 +21,9 @@ if (testDatabaseUrl) {
 }
 
 afterAll(async () => {
+  if (testSql && ingestionRunIds.length > 0) {
+    await testSql`DELETE FROM rag.ingestion_runs WHERE id = ANY(${testSql.array(ingestionRunIds)}::uuid[])`;
+  }
   await testSql?.end();
 });
 
@@ -126,5 +130,65 @@ repositoryTests("RAG document replacement transaction", () => {
     expect(chunks.map(({ content }) => content)).toEqual(
       winningWrite!.chunks.map(({ content }) => content),
     );
+  });
+
+  test("rejects stale revisions and keeps a tombstone after deletion", async () => {
+    const revision1 = "2099-12-13T00:00:01Z";
+    const revision2 = "2099-12-13T00:00:02Z";
+    await replaceDocument({
+      ...base,
+      sourceRevision: revision2,
+      contentHash: "newer",
+      chunks: [chunk("newer content", 0)],
+    }, testSql!);
+
+    const stale = await replaceDocument({
+      ...base,
+      sourceRevision: revision1,
+      contentHash: "older",
+      chunks: [chunk("older content", 0)],
+    }, testSql!);
+    expect(stale).toBeNull();
+
+    await removeDocument({
+      sourceType: base.sourceType,
+      sourceRef,
+      sourceRevision: "2099-12-13T00:00:03Z",
+    }, testSql!);
+    const staleAfterDelete = await replaceDocument({
+      ...base,
+      sourceRevision: revision2,
+      contentHash: "newer",
+      chunks: [chunk("newer content", 0)],
+    }, testSql!);
+    expect(staleAfterDelete).toBeNull();
+
+    const rows = await testSql!<{ status: string; source_revision: string }[]>`
+      SELECT status, source_revision FROM rag.documents
+      WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
+    `;
+    const chunks = await testSql!<{ count: string }[]>`
+      SELECT count(*)::text AS count FROM rag.chunks
+      WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
+    `;
+    expect(rows[0]?.status).toBe("deleted");
+    expect(new Date(rows[0]!.source_revision).toISOString()).toBe("2099-12-13T00:00:03.000Z");
+    expect(chunks[0]?.count).toBe("0");
+  });
+
+  test("deduplicates an idempotency key and reopens only failed runs", async () => {
+    const key = `repository-test:${crypto.randomUUID()}`;
+    const first = await createIngestionRun("knowledge", { test: true }, key);
+    ingestionRunIds.push(first.id);
+    const duplicate = await createIngestionRun("knowledge", { test: true }, key);
+    expect(first.created).toBe(true);
+    expect(duplicate).toEqual({ id: first.id, status: "pending", created: false });
+
+    await updateIngestionRun(first.id, { status: "failed", errorMessage: "retry me" });
+    const retry = await createIngestionRun("knowledge", { test: true }, key);
+    expect(retry).toEqual({ id: first.id, status: "pending", created: true });
+    await updateIngestionRun(first.id, { status: "completed", chunksWritten: 1 });
+    const completed = await createIngestionRun("knowledge", { test: true }, key);
+    expect(completed).toEqual({ id: first.id, status: "completed", created: false });
   });
 });

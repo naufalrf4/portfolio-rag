@@ -73,8 +73,11 @@ interface ConfirmResponse {
 }
 
 interface IngestRequest {
-  type: "knowledge" | "project" | "about" | "blog" | "all",
+  type: "knowledge" | "project" | "about" | "blog" | "all" | "delete";
   documentId?: string;
+  sourceType?: string;
+  sourceRevision?: string;
+  idempotencyKey?: string;
 }
 
 interface IngestResponse {

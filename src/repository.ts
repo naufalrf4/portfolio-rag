@@ -95,6 +95,7 @@ interface DocRow {
   metadata: Record<string, unknown>;
   content_hash: string | null;
   content_excerpt: string | null;
+  source_revision: string;
   last_ingested_at: string | null;
   created_at: string;
   updated_at: string;
@@ -113,10 +114,11 @@ export async function replaceDocument(
     metadata: Record<string, unknown>;
     contentHash: string | null;
     contentExcerpt: string | null;
+    sourceRevision?: string | undefined;
     chunks: ChunkWritePayload[];
   },
   database: Sql = sql,
-): Promise<DocRow> {
+): Promise<DocRow | null> {
   for (const chunk of params.chunks) {
     if (chunk.embedding.length === 0) {
       throw new Error(
@@ -129,7 +131,7 @@ export async function replaceDocument(
     const rows = await tx<DocRow[]>`
       INSERT INTO rag.documents (
         source_type, source_ref, title, visibility, sensitivity,
-        storage_key, mime_type, tags, metadata, content_hash, content_excerpt, status
+        storage_key, mime_type, tags, metadata, content_hash, content_excerpt, source_revision, status
       ) VALUES (
         ${params.sourceType}, ${params.sourceRef}, ${params.title},
         ${params.visibility}, ${params.sensitivity},
@@ -137,7 +139,8 @@ export async function replaceDocument(
         ${database.json(params.tags)}, ${database.json(
           params.metadata as Record<string, string | number | boolean | null>,
         )},
-        ${params.contentHash}, ${params.contentExcerpt}, 'ready'
+        ${params.contentHash}, ${params.contentExcerpt},
+        COALESCE(${params.sourceRevision ?? null}::timestamptz, now()), 'ready'
       )
       ON CONFLICT (source_type, source_ref) DO UPDATE SET
         title = EXCLUDED.title,
@@ -149,10 +152,13 @@ export async function replaceDocument(
         metadata = EXCLUDED.metadata,
         content_hash = EXCLUDED.content_hash,
         content_excerpt = EXCLUDED.content_excerpt,
+        source_revision = EXCLUDED.source_revision,
         updated_at = now()
+      WHERE rag.documents.source_revision < EXCLUDED.source_revision
       RETURNING *
     `;
-    const document = rows[0]!;
+    const document = rows[0];
+    if (!document) return null;
     await tx`DELETE FROM rag.chunks WHERE document_id = ${document.id}`;
 
     for (const chunk of params.chunks) {
@@ -192,16 +198,63 @@ export async function replaceDocument(
   });
 }
 
+export async function removeDocument(params: {
+  sourceType: string;
+  sourceRef: string;
+  sourceRevision: string;
+}, database: Sql = sql): Promise<void> {
+  await database.begin(async (tx) => {
+    const rows = await tx<{ id: string }[]>`
+      INSERT INTO rag.documents (
+        source_type, source_ref, title, visibility, sensitivity, status, source_revision
+      ) VALUES (
+        ${params.sourceType}, ${params.sourceRef}, 'Deleted source', 'private',
+        'normal', 'deleted', ${params.sourceRevision}::timestamptz
+      )
+      ON CONFLICT (source_type, source_ref) DO UPDATE SET
+        status = 'deleted', source_revision = EXCLUDED.source_revision, updated_at = now()
+      WHERE rag.documents.source_revision < EXCLUDED.source_revision
+      RETURNING id
+    `;
+    if (rows[0]) await tx`DELETE FROM rag.chunks WHERE document_id = ${rows[0].id}`;
+  });
+}
+
 export async function createIngestionRun(
   triggerType: string,
   requestPayload: Record<string, unknown>,
-): Promise<{ id: string }> {
-  const rows = await sql<{ id: string }[]>`
-    INSERT INTO rag.ingestion_runs (trigger_type, request_payload, status)
-    VALUES (${triggerType}, ${sql.json(requestPayload as never)}, 'pending')
-    RETURNING id
+  idempotencyKey?: string,
+): Promise<{ id: string; status: string; created: boolean }> {
+  if (!idempotencyKey) {
+    const rows = await sql<{ id: string; status: string }[]>`
+      INSERT INTO rag.ingestion_runs (trigger_type, request_payload, status)
+      VALUES (${triggerType}, ${sql.json(requestPayload as never)}, 'pending')
+      RETURNING id, status
+    `;
+    return { ...rows[0]!, created: true };
+  }
+
+  const inserted = await sql<{ id: string; status: string }[]>`
+    INSERT INTO rag.ingestion_runs (trigger_type, request_payload, idempotency_key, status)
+    VALUES (${triggerType}, ${sql.json(requestPayload as never)}, ${idempotencyKey}, 'pending')
+    ON CONFLICT (idempotency_key) DO UPDATE SET
+      trigger_type = EXCLUDED.trigger_type,
+      request_payload = EXCLUDED.request_payload,
+      status = 'pending',
+      chunks_written = 0,
+      error_message = NULL,
+      started_at = now(),
+      completed_at = NULL
+    WHERE rag.ingestion_runs.status = 'failed'
+    RETURNING id, status
   `;
-  return rows[0]!;
+  if (inserted[0]) return { ...inserted[0], created: true };
+
+  const existing = await sql<{ id: string; status: string }[]>`
+    SELECT id, status FROM rag.ingestion_runs WHERE idempotency_key = ${idempotencyKey}
+  `;
+  if (!existing[0]) throw new Error('Idempotent ingestion run disappeared');
+  return { ...existing[0], created: false };
 }
 
 export async function updateIngestionRun(
