@@ -85,8 +85,13 @@ export async function getKnowledgeDocById(
   return adminRequest("GET", `/api/v1/internal/knowledge/${documentId}`);
 }
 
-export async function markKnowledgeDocIndexed(documentId: string): Promise<void> {
-  await adminRequest("PATCH", `/api/v1/internal/knowledge/${documentId}/indexed`);
+export async function markKnowledgeDocIndexed(documentId: string, sourceRevision: string): Promise<boolean> {
+  const result = await adminRequest<{ success: boolean }>(
+    "PATCH",
+    `/api/v1/internal/knowledge/${documentId}/indexed`,
+    { sourceRevision },
+  );
+  return result.success;
 }
 
 export async function getChatLog(sessionId: string): Promise<ChatLogMessage[]> {

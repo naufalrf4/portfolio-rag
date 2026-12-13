@@ -212,6 +212,9 @@ export async function removeDocument(params: {
         'normal', 'deleted', ${params.sourceRevision}::timestamptz
       )
       ON CONFLICT (source_type, source_ref) DO UPDATE SET
+        title = 'Deleted source', visibility = 'private', sensitivity = 'normal',
+        storage_key = NULL, mime_type = NULL, tags = '{}', metadata = '{}',
+        content_hash = NULL, content_excerpt = NULL,
         status = 'deleted', source_revision = EXCLUDED.source_revision, updated_at = now()
       WHERE rag.documents.source_revision < EXCLUDED.source_revision
       RETURNING id
@@ -224,20 +227,21 @@ export async function createIngestionRun(
   triggerType: string,
   requestPayload: Record<string, unknown>,
   idempotencyKey?: string,
-): Promise<{ id: string; status: string; attemptToken: string | null; created: boolean }> {
+  database: Sql = sql,
+): Promise<{ id: string; status: string; attemptToken: string | null; created: boolean; operationMatches: boolean }> {
   const attemptToken = crypto.randomUUID();
   if (!idempotencyKey) {
-    const rows = await sql<{ id: string; status: string; attempt_token: string }[]>`
+    const rows = await database<{ id: string; status: string; attempt_token: string }[]>`
       INSERT INTO rag.ingestion_runs (trigger_type, request_payload, attempt_token, status)
-      VALUES (${triggerType}, ${sql.json(requestPayload as never)}, ${attemptToken}, 'pending')
+      VALUES (${triggerType}, ${database.json(requestPayload as never)}, ${attemptToken}, 'pending')
       RETURNING id, status, attempt_token
     `;
-    return { id: rows[0]!.id, status: rows[0]!.status, attemptToken: rows[0]!.attempt_token, created: true };
+    return { id: rows[0]!.id, status: rows[0]!.status, attemptToken: rows[0]!.attempt_token, created: true, operationMatches: true };
   }
 
-  const inserted = await sql<{ id: string; status: string; attempt_token: string }[]>`
+  const inserted = await database<{ id: string; status: string; attempt_token: string }[]>`
     INSERT INTO rag.ingestion_runs (trigger_type, request_payload, idempotency_key, attempt_token, status)
-    VALUES (${triggerType}, ${sql.json(requestPayload as never)}, ${idempotencyKey}, ${attemptToken}, 'pending')
+    VALUES (${triggerType}, ${database.json(requestPayload as never)}, ${idempotencyKey}, ${attemptToken}, 'pending')
     ON CONFLICT (idempotency_key) DO UPDATE SET
       trigger_type = EXCLUDED.trigger_type,
       request_payload = EXCLUDED.request_payload,
@@ -247,8 +251,12 @@ export async function createIngestionRun(
       error_message = NULL,
       started_at = now(),
       completed_at = NULL
-    WHERE rag.ingestion_runs.status = 'failed'
-      OR (rag.ingestion_runs.status = 'pending' AND rag.ingestion_runs.started_at < now() - interval '3 minutes')
+    WHERE rag.ingestion_runs.trigger_type = EXCLUDED.trigger_type
+      AND rag.ingestion_runs.request_payload = EXCLUDED.request_payload
+      AND (
+        rag.ingestion_runs.status = 'failed'
+        OR (rag.ingestion_runs.status = 'pending' AND rag.ingestion_runs.started_at < now() - interval '3 minutes')
+      )
     RETURNING id, status, attempt_token
   `;
   if (inserted[0]) {
@@ -257,14 +265,17 @@ export async function createIngestionRun(
       status: inserted[0].status,
       attemptToken: inserted[0].attempt_token,
       created: true,
+      operationMatches: true,
     };
   }
 
-  const existing = await sql<{ id: string; status: string }[]>`
-    SELECT id, status FROM rag.ingestion_runs WHERE idempotency_key = ${idempotencyKey}
+  const existing = await database<{ id: string; status: string; operation_matches: boolean }[]>`
+    SELECT id, status,
+      trigger_type = ${triggerType} AND request_payload = ${database.json(requestPayload as never)} AS operation_matches
+    FROM rag.ingestion_runs WHERE idempotency_key = ${idempotencyKey}
   `;
   if (!existing[0]) throw new Error('Idempotent ingestion run disappeared');
-  return { ...existing[0], attemptToken: null, created: false };
+  return { ...existing[0], attemptToken: null, created: false, operationMatches: existing[0].operation_matches };
 }
 
 export async function updateIngestionRun(
@@ -276,6 +287,7 @@ export async function updateIngestionRun(
     chunksWritten?: number | null;
     errorMessage?: string | null;
   },
+  database: Sql = sql,
 ): Promise<boolean> {
   const setClauses: string[] = [];
   const vals: unknown[] = [];
@@ -303,15 +315,19 @@ export async function updateIngestionRun(
 
   setClauses.push(`attempt_token = $${idx++}`);
   vals.push(attemptToken, runId, attemptToken);
-  const rows = await sql.unsafe<{ id: string }[]>(
+  const rows = await database.unsafe<{ id: string }[]>(
     `UPDATE rag.ingestion_runs SET ${setClauses.join(", ")} WHERE id = $${idx} AND attempt_token = $${idx + 1} RETURNING id`,
     vals as never[],
   );
   return rows.length > 0;
 }
 
-export async function refreshIngestionRunLease(runId: string, attemptToken: string): Promise<boolean> {
-  const rows = await sql<{ id: string }[]>`
+export async function refreshIngestionRunLease(
+  runId: string,
+  attemptToken: string,
+  database: Sql = sql,
+): Promise<boolean> {
+  const rows = await database<{ id: string }[]>`
     UPDATE rag.ingestion_runs SET started_at = now()
     WHERE id = ${runId} AND attempt_token = ${attemptToken} AND status = 'pending'
     RETURNING id

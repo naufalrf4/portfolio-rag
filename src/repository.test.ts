@@ -13,6 +13,10 @@ const testDatabaseUrl = process.env.RAG_REPOSITORY_TEST_DATABASE_URL;
 let testSql: ReturnType<typeof postgres> | null = null;
 const ingestionRunIds: string[] = [];
 
+if (!testDatabaseUrl) {
+  console.warn('Skipping PostgreSQL repository tests: RAG_REPOSITORY_TEST_DATABASE_URL is not set.');
+}
+
 if (testDatabaseUrl) {
   const url = new URL(testDatabaseUrl);
   const loopbackHosts = new Set(["localhost", "127.0.0.1", "::1"]);
@@ -36,7 +40,12 @@ afterAll(async () => {
 const repositoryTests = testSql ? describe : describe.skip;
 
 repositoryTests("RAG document replacement transaction", () => {
-  function chunk(content: string, chunkIndex: number, dimension = 1536): ChunkWritePayload {
+  function chunk(
+    content: string,
+    chunkIndex: number,
+    dimension = 1536,
+    chunkSourceRef = sourceRef,
+  ): ChunkWritePayload {
     return {
       chunkIndex,
       content,
@@ -46,7 +55,7 @@ repositoryTests("RAG document replacement transaction", () => {
       metadata: {},
       visibility: "public",
       sourceType: "transaction-test",
-      sourceRef,
+      sourceRef: chunkSourceRef,
     };
   }
 
@@ -69,6 +78,10 @@ repositoryTests("RAG document replacement transaction", () => {
       "DELETE FROM rag.documents WHERE source_type = $1 AND source_ref = $2",
       [base.sourceType, sourceRef],
     );
+    await testSql!`
+      DELETE FROM rag.documents
+      WHERE source_type = ${base.sourceType} AND source_ref = ${`${sourceRef}-concurrent`}
+    `;
   });
 
   test("rolls back document metadata and deleted chunks when a later insert fails", async () => {
@@ -89,7 +102,7 @@ repositoryTests("RAG document replacement transaction", () => {
         },
         testSql!,
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow(/dimensions/i);
 
     const documents = await testSql!<{ content_hash: string }[]>`
       SELECT content_hash FROM rag.documents
@@ -106,28 +119,29 @@ repositoryTests("RAG document replacement transaction", () => {
   });
 
   test("serializes concurrent replacements for a new source without mixing chunks", async () => {
+    const concurrentSourceRef = `${sourceRef}-concurrent`;
     const writes = [
       {
         contentHash: "concurrent-a",
-        chunks: [chunk("a-0", 0), chunk("a-1", 1)],
+        chunks: [chunk("a-0", 0, 1536, concurrentSourceRef), chunk("a-1", 1, 1536, concurrentSourceRef)],
       },
       {
         contentHash: "concurrent-b",
-        chunks: [chunk("b-0", 0), chunk("b-1", 1), chunk("b-2", 2)],
+        chunks: [chunk("b-0", 0, 1536, concurrentSourceRef), chunk("b-1", 1, 1536, concurrentSourceRef), chunk("b-2", 2, 1536, concurrentSourceRef)],
       },
     ];
 
     await Promise.all(
-      writes.map((write) => replaceDocument({ ...base, ...write }, testSql!)),
+      writes.map((write) => replaceDocument({ ...base, sourceRef: concurrentSourceRef, ...write }, testSql!)),
     );
 
     const documents = await testSql!<{ content_hash: string }[]>`
       SELECT content_hash FROM rag.documents
-      WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
+      WHERE source_type = ${base.sourceType} AND source_ref = ${concurrentSourceRef}
     `;
     const chunks = await testSql!<{ content: string }[]>`
       SELECT content FROM rag.chunks
-      WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
+      WHERE source_type = ${base.sourceType} AND source_ref = ${concurrentSourceRef}
       ORDER BY chunk_index
     `;
     const winningWrite = writes.find((write) => write.contentHash === documents[0]?.content_hash);
@@ -155,6 +169,12 @@ repositoryTests("RAG document replacement transaction", () => {
       chunks: [chunk("older content", 0)],
     }, testSql!);
     expect(stale).toBeNull();
+    const chunksAfterStaleWrite = await testSql!<{ content: string }[]>`
+      SELECT content FROM rag.chunks
+      WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
+      ORDER BY chunk_index
+    `;
+    expect(chunksAfterStaleWrite.map((row) => row.content)).toEqual(["newer content"]);
 
     await removeDocument({
       sourceType: base.sourceType,
@@ -168,6 +188,11 @@ repositoryTests("RAG document replacement transaction", () => {
       chunks: [chunk("newer content", 0)],
     }, testSql!);
     expect(staleAfterDelete).toBeNull();
+    const chunksAfterStaleDeleteReplay = await testSql!<{ count: string }[]>`
+      SELECT count(*)::text AS count FROM rag.chunks
+      WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
+    `;
+    expect(chunksAfterStaleDeleteReplay[0]?.count).toBe("0");
 
     const rows = await testSql!<{ status: string; source_revision: string }[]>`
       SELECT status, source_revision FROM rag.documents
@@ -184,38 +209,40 @@ repositoryTests("RAG document replacement transaction", () => {
 
   test("deduplicates keys, recovers stale runs, and fences superseded attempts", async () => {
     const key = `repository-test:${crypto.randomUUID()}`;
-    const first = await createIngestionRun("knowledge", { test: true }, key);
+    const first = await createIngestionRun("knowledge", { test: true }, key, testSql!);
     ingestionRunIds.push(first.id);
-    const duplicate = await createIngestionRun("knowledge", { test: true }, key);
+    const duplicate = await createIngestionRun("knowledge", { test: true }, key, testSql!);
     expect(first.created).toBe(true);
     expect(duplicate).toMatchObject({ id: first.id, status: "pending", attemptToken: null, created: false });
+    const reusedKey = await createIngestionRun("project", { test: true }, key, testSql!);
+    expect(reusedKey).toMatchObject({ id: first.id, created: false, operationMatches: false });
 
-    expect(await updateIngestionRun(first.id, first.attemptToken!, { status: "failed", errorMessage: "retry me" })).toBe(true);
-    const retry = await createIngestionRun("knowledge", { test: true }, key);
+    expect(await updateIngestionRun(first.id, first.attemptToken!, { status: "failed", errorMessage: "retry me" }, testSql!)).toBe(true);
+    const retry = await createIngestionRun("knowledge", { test: true }, key, testSql!);
     expect(retry).toMatchObject({ id: first.id, status: "pending", created: true });
     expect(retry.attemptToken).not.toBe(first.attemptToken);
-    expect(await updateIngestionRun(first.id, first.attemptToken!, { status: "completed", chunksWritten: 1 })).toBe(false);
-    expect(await updateIngestionRun(first.id, retry.attemptToken!, { status: "completed", chunksWritten: 1 })).toBe(true);
-    const completed = await createIngestionRun("knowledge", { test: true }, key);
+    expect(await updateIngestionRun(first.id, first.attemptToken!, { status: "completed", chunksWritten: 1 }, testSql!)).toBe(false);
+    expect(await updateIngestionRun(first.id, retry.attemptToken!, { status: "completed", chunksWritten: 1 }, testSql!)).toBe(true);
+    const completed = await createIngestionRun("knowledge", { test: true }, key, testSql!);
     expect(completed).toMatchObject({ id: first.id, status: "completed", created: false });
 
     const staleKey = `repository-stale-test:${crypto.randomUUID()}`;
-    const stale = await createIngestionRun("knowledge", { test: true }, staleKey);
+    const stale = await createIngestionRun("knowledge", { test: true }, staleKey, testSql!);
     ingestionRunIds.push(stale.id);
     await testSql!`
       UPDATE rag.ingestion_runs SET started_at = now() - interval '4 minutes' WHERE id = ${stale.id}
     `;
-    expect(await refreshIngestionRunLease(stale.id, stale.attemptToken!)).toBe(true);
-    const active = await createIngestionRun("knowledge", { test: true }, staleKey);
+    expect(await refreshIngestionRunLease(stale.id, stale.attemptToken!, testSql!)).toBe(true);
+    const active = await createIngestionRun("knowledge", { test: true }, staleKey, testSql!);
     expect(active).toMatchObject({ id: stale.id, status: "pending", attemptToken: null, created: false });
     await testSql!`
       UPDATE rag.ingestion_runs SET started_at = now() - interval '4 minutes' WHERE id = ${stale.id}
     `;
-    const recovered = await createIngestionRun("knowledge", { test: true }, staleKey);
+    const recovered = await createIngestionRun("knowledge", { test: true }, staleKey, testSql!);
     expect(recovered).toMatchObject({ id: stale.id, status: "pending", created: true });
     expect(recovered.attemptToken).not.toBe(stale.attemptToken);
-    expect(await updateIngestionRun(stale.id, stale.attemptToken!, { status: "completed" })).toBe(false);
-    expect(await updateIngestionRun(stale.id, recovered.attemptToken!, { status: "completed" })).toBe(true);
-    expect(await refreshIngestionRunLease(stale.id, stale.attemptToken!)).toBe(false);
+    expect(await updateIngestionRun(stale.id, stale.attemptToken!, { status: "completed" }, testSql!)).toBe(false);
+    expect(await updateIngestionRun(stale.id, recovered.attemptToken!, { status: "completed" }, testSql!)).toBe(true);
+    expect(await refreshIngestionRunLease(stale.id, stale.attemptToken!, testSql!)).toBe(false);
   });
 });

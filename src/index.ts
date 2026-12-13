@@ -326,8 +326,15 @@ app.post("/ingest", async (c) => {
   if (ingestRequest.type === "delete" && !["knowledge", "project", "blog"].includes(ingestRequest.sourceType ?? "")) {
     throw new RagServiceError("sourceType is required for deletion.", "INVALID_INGEST_REQUEST", 400);
   }
-  if (ingestRequest.sourceRevision && !Number.isFinite(Date.parse(ingestRequest.sourceRevision))) {
-    throw new RagServiceError("sourceRevision must be a valid timestamp.", "INVALID_INGEST_REQUEST", 400);
+  if (
+    ingestRequest.sourceRevision !== undefined &&
+    !/^\d+$/.test(ingestRequest.sourceRevision) &&
+    !Number.isFinite(Date.parse(ingestRequest.sourceRevision))
+  ) {
+    throw new RagServiceError("sourceRevision must be a valid revision.", "INVALID_INGEST_REQUEST", 400);
+  }
+  if (ingestRequest.type === "delete" && !ingestRequest.sourceRevision) {
+    throw new RagServiceError("sourceRevision is required for deletion.", "INVALID_INGEST_REQUEST", 400);
   }
 
   const result: IngestResponse = await ingest(ingestRequest);

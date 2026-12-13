@@ -188,10 +188,11 @@ async function ingestTextDocument(params: {
 }
 
 async function ingestKnowledgeDoc(
-  doc: { id: string; filename: string; content: string; indexed: boolean },
+  doc: { id: string; filename: string; content: string; indexed: boolean; updatedAt?: string },
   runId: string,
   sourceRevision?: string | undefined,
 ): Promise<{ chunksWritten: number; source: string }> {
+  const revision = sourceRevision ?? doc.updatedAt;
   const result = await ingestTextDocument({
     sourceType: "knowledge",
     sourceRef: doc.id,
@@ -203,9 +204,9 @@ async function ingestKnowledgeDoc(
     storageKey: null,
     tags: ["knowledge"],
     extraMetadata: { origin: "knowledge-doc", run_id: runId },
-    sourceRevision,
+    sourceRevision: revision,
   });
-  await adminClient.markKnowledgeDocIndexed(doc.id);
+  if (revision) await adminClient.markKnowledgeDocIndexed(doc.id, revision);
   return result;
 }
 
@@ -349,12 +350,17 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
     request.idempotencyKey,
   );
   if (!run.created) {
+    if (!run.operationMatches) {
+      throw new RagServiceError(
+        'This idempotency key is already bound to a different ingestion request.',
+        'INGEST_IDEMPOTENCY_CONFLICT',
+        409,
+      );
+    }
     if (run.status === 'completed' || run.status === 'partial') {
       return { success: true, chunksIngested: 0, source: request.documentId ?? request.type };
     }
-    if (run.status !== 'failed') {
-      throw new RagServiceError('An ingestion with this idempotency key is still running.', 'INGEST_IN_PROGRESS', 409);
-    }
+    throw new RagServiceError('An ingestion with this idempotency key is already claimed.', 'INGEST_IN_PROGRESS', 409);
   }
   const runId = run.id;
   const attemptToken = run.attemptToken;
