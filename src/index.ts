@@ -11,6 +11,7 @@ import { RagServiceError } from "./errors";
 import { executeSubmitGuestbook, executeSendMessage, executeCreateBooking } from "./agentic-tools";
 import { checkRateLimit, getRateLimitHeaders } from "./rate-limiter";
 import { fetchLlmConfigFromAdmin } from "./llm-config-service";
+import { isTimestampRevision } from "@naufalrf/contracts";
 
 const app = new Hono();
 
@@ -287,7 +288,7 @@ app.post("/ingest", async (c) => {
 
   const raw = body as Record<string, unknown>;
   const type = String(raw.type ?? "all");
-  if (!["knowledge", "project", "blog", "about", "all"].includes(type)) {
+  if (!["knowledge", "project", "blog", "about", "all", "delete"].includes(type)) {
     throw new RagServiceError(
       `Invalid ingest type "${type}".`,
       "INVALID_INGEST_REQUEST",
@@ -301,11 +302,24 @@ app.post("/ingest", async (c) => {
   if (typeof raw.documentId === "string") {
     ingestRequest.documentId = raw.documentId;
   }
+  if (typeof raw.sourceType === "string") ingestRequest.sourceType = raw.sourceType;
+  if (raw.sourceRevision !== undefined) {
+    if (typeof raw.sourceRevision !== "string" || !isTimestampRevision(raw.sourceRevision)) {
+      throw new RagServiceError("sourceRevision must be a valid revision.", "INVALID_INGEST_REQUEST", 400);
+    }
+    ingestRequest.sourceRevision = raw.sourceRevision;
+  }
+  const idempotencyKey = c.req.header("Idempotency-Key");
+  if (idempotencyKey && (idempotencyKey.length > 200 || idempotencyKey.trim() !== idempotencyKey)) {
+    throw new RagServiceError("Idempotency-Key must be at most 200 characters and trimmed.", "INVALID_INGEST_REQUEST", 400);
+  }
+  if (idempotencyKey) ingestRequest.idempotencyKey = idempotencyKey;
 
   if (
     (ingestRequest.type === "knowledge" ||
       ingestRequest.type === "project" ||
-      ingestRequest.type === "blog") &&
+      ingestRequest.type === "blog" ||
+      ingestRequest.type === "delete") &&
     !ingestRequest.documentId
   ) {
     throw new RagServiceError(
@@ -313,6 +327,13 @@ app.post("/ingest", async (c) => {
       "INVALID_INGEST_REQUEST",
       400,
     );
+  }
+
+  if (ingestRequest.type === "delete" && !["knowledge", "project", "blog"].includes(ingestRequest.sourceType ?? "")) {
+    throw new RagServiceError("sourceType is required for deletion.", "INVALID_INGEST_REQUEST", 400);
+  }
+  if (ingestRequest.type === "delete" && !ingestRequest.sourceRevision) {
+    throw new RagServiceError("sourceRevision is required for deletion.", "INVALID_INGEST_REQUEST", 400);
   }
 
   const result: IngestResponse = await ingest(ingestRequest);

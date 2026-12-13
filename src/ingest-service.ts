@@ -1,3 +1,4 @@
+import { isTimestampRevision } from "@naufalrf/contracts";
 import * as adminClient from "./admin-client";
 import { config } from "./config";
 import { embedTexts } from "./embedding";
@@ -84,7 +85,9 @@ function chunkText(
   return chunks;
 }
 
-async function ingestTextDocument(params: {
+type Attempt = { id: string; signal: AbortSignal; revision: string | undefined };
+
+async function ingestTextDocument(attempt: Attempt, params: {
   sourceType: string;
   sourceRef: string;
   title: string;
@@ -95,7 +98,8 @@ async function ingestTextDocument(params: {
   storageKey: string | null;
   tags: string[];
   extraMetadata: Record<string, unknown>;
-}): Promise<{ chunksWritten: number; source: string }> {
+  sourceRevision: string;
+}): Promise<{ chunksWritten: number; source: string; contentHash: string | null }> {
   const {
     sourceType,
     sourceRef,
@@ -107,8 +111,24 @@ async function ingestTextDocument(params: {
     storageKey,
     tags,
     extraMetadata,
+    sourceRevision,
   } = params;
 
+  attempt.signal.throwIfAborted();
+  const contentTime = revisionMillis(sourceRevision, sourceType);
+  if (attempt.revision !== undefined) {
+    const eventTime = revisionMillis(attempt.revision);
+    if (eventTime < contentTime) {
+      return { chunksWritten: 0, source: `${sourceType}:${sourceRef}`, contentHash: null };
+    }
+    if (eventTime > contentTime) {
+      throw new RagServiceError(
+        "Source revision is not available yet.",
+        sourceType === "knowledge" ? "KNOWLEDGE_REVISION_PENDING" : "SOURCE_REVISION_PENDING",
+        502,
+      );
+    }
+  }
   if (!text.trim()) {
     throw new RagServiceError(
       `No content available for ${sourceType}:${sourceRef}.`,
@@ -135,23 +155,6 @@ async function ingestTextDocument(params: {
         .join(""),
     );
   const excerpt = text.slice(0, 500).trim();
-
-  const document = await repository.upsertDocument({
-    sourceType,
-    sourceRef,
-    title,
-    visibility,
-    sensitivity,
-    storageKey,
-    mimeType,
-    tags,
-    metadata: {
-      ...buildSourceMetadata(sourceType, sourceRef, title),
-      ...extraMetadata,
-    },
-    contentHash,
-    contentExcerpt: excerpt,
-  });
 
   const chunkRows: ChunkWritePayload[] = [];
   for (let i = 0; i < rawChunks.length; i++) {
@@ -180,16 +183,50 @@ async function ingestTextDocument(params: {
     });
   }
 
-  await repository.replaceChunks(document.id, chunkRows);
+  attempt.signal.throwIfAborted();
+  const saved = await repository.replaceDocument({
+    sourceType,
+    sourceRef,
+    title,
+    visibility,
+    sensitivity,
+    storageKey,
+    mimeType,
+    tags,
+    metadata: {
+      ...buildSourceMetadata(sourceType, sourceRef, title),
+      ...extraMetadata,
+    },
+    contentHash,
+    contentExcerpt: excerpt,
+    sourceRevision,
+    chunks: chunkRows,
+  });
 
-  return { chunksWritten: chunkRows.length, source };
+  return { chunksWritten: saved ? chunkRows.length : 0, source, contentHash };
+}
+
+function revisionMillis(value: string, sourceType?: string): number {
+  // PostgreSQL accepts a space separator and +07 or +0700. Parse one ISO shape on Bun.
+  const millis = typeof value === "string" && isTimestampRevision(value)
+    ? Date.parse(value.replace(" ", "T").replace(/([+-]\d{2})$/, "$1:00").replace(/([+-]\d{2})(\d{2})$/, "$1:$2"))
+    : NaN;
+  if (!Number.isFinite(millis)) {
+    throw new RagServiceError(
+      "Invalid source revision from Admin.",
+      sourceType === "knowledge" ? "INVALID_KNOWLEDGE_REVISION" : "INVALID_SOURCE_REVISION",
+      502,
+    );
+  }
+  return millis;
 }
 
 async function ingestKnowledgeDoc(
-  doc: { id: string; filename: string; content: string; indexed: boolean },
-  runId: string,
+  doc: ContentExport["knowledgeDocs"][number],
+  attempt: Attempt,
 ): Promise<{ chunksWritten: number; source: string }> {
-  const result = await ingestTextDocument({
+  const revision = doc.sourceRevision;
+  const result = await ingestTextDocument(attempt, {
     sourceType: "knowledge",
     sourceRef: doc.id,
     title: doc.filename,
@@ -199,23 +236,23 @@ async function ingestKnowledgeDoc(
     mimeType: "text/plain",
     storageKey: null,
     tags: ["knowledge"],
-    extraMetadata: { origin: "knowledge-doc", run_id: runId },
+    extraMetadata: { origin: "knowledge-doc", run_id: attempt.id },
+    sourceRevision: revision,
   });
-  await adminClient.markKnowledgeDocIndexed(doc.id);
+  // A previous write can commit before its Admin acknowledgement is lost.
+  // A stale revision, changed payload or tombstone must never be acknowledged.
+  attempt.signal.throwIfAborted();
+  if (result.contentHash && (result.chunksWritten > 0 ||
+    await repository.hasReadyDocument("knowledge", doc.id, revision, result.contentHash))) {
+    attempt.signal.throwIfAborted();
+    await adminClient.markKnowledgeDocIndexed(doc.id, revision);
+  }
   return result;
 }
 
 async function ingestProject(
-  project: {
-    title: string;
-    slug: string;
-    summary: string;
-    description: string;
-    content: string;
-    techStack: string[];
-    contexts?: Array<{ title: string; content: string }>;
-  },
-  runId: string,
+  project: ContentExport["projects"][number],
+  attempt: Attempt,
 ): Promise<{ chunksWritten: number; source: string }> {
   const sections: string[] = [
     `# ${project.title}`,
@@ -237,7 +274,7 @@ async function ingestProject(
     }
   }
 
-  return ingestTextDocument({
+  return ingestTextDocument(attempt, {
     sourceType: "project",
     sourceRef: project.slug,
     title: project.title,
@@ -247,13 +284,14 @@ async function ingestProject(
     mimeType: "text/markdown",
     storageKey: null,
     tags: ["project"],
-    extraMetadata: { origin: "project-export", run_id: runId },
+    extraMetadata: { origin: "project-export", run_id: attempt.id },
+    sourceRevision: project.sourceRevision,
   });
 }
 
 async function ingestAbout(
   export_: ContentExport,
-  runId: string,
+  attempt: Attempt,
 ): Promise<{ chunksWritten: number; source: string }> {
   const about = export_.aboutMe;
   const experienceLines = about.experience.map((item) => {
@@ -275,7 +313,7 @@ async function ingestAbout(
       : "",
   ];
 
-  return ingestTextDocument({
+  return ingestTextDocument(attempt, {
     sourceType: "about",
     sourceRef: "naufal",
     title: "About NaufalRF",
@@ -285,22 +323,14 @@ async function ingestAbout(
     mimeType: "text/markdown",
     storageKey: null,
     tags: ["about"],
-    extraMetadata: { origin: "about-export", run_id: runId },
+    extraMetadata: { origin: "about-export", run_id: attempt.id },
+    sourceRevision: about.sourceRevision,
   });
 }
 
 async function ingestBlog(
-  blog: {
-    id: string;
-    url: string;
-    title: string;
-    description: string | null;
-    category: string | null;
-    tags: string[];
-    publishedAt: string;
-    visible: boolean;
-  },
-  runId: string,
+  blog: ContentExport["blogs"][number],
+  attempt: Attempt,
 ): Promise<{ chunksWritten: number; source: string }> {
   const sections: string[] = [
     `# ${blog.title}`,
@@ -312,7 +342,7 @@ ${blog.description.trim()}` : "",
     `Read more: ${blog.url}`,
   ];
 
-  return ingestTextDocument({
+  return ingestTextDocument(attempt, {
     sourceType: "blog",
     sourceRef: blog.id,
     title: blog.title,
@@ -324,19 +354,79 @@ ${blog.description.trim()}` : "",
     tags: ["blog"],
     extraMetadata: {
       origin: "blog-export",
-      run_id: runId,
+      run_id: attempt.id,
       url: blog.url,
       route: blog.url,
       route_label: `Read: ${blog.title}`,
     },
+    sourceRevision: blog.sourceRevision,
   });
 }
 
 export async function ingest(request: IngestRequest): Promise<IngestResponse> {
-  const run = await repository.createIngestionRun(request.type, request as unknown as Record<string, unknown>);
+  const run = await repository.createIngestionRun(
+    request.type,
+    request as unknown as Record<string, unknown>,
+    request.idempotencyKey,
+  );
+  if (!run.created) {
+    if (!run.operationMatches) {
+      throw new RagServiceError(
+        'This idempotency key is already bound to a different ingestion request.',
+        'INGEST_IDEMPOTENCY_CONFLICT',
+        409,
+      );
+    }
+    if (run.status === 'completed') {
+      return { success: true, chunksIngested: 0, source: request.documentId ?? request.type };
+    }
+    throw new RagServiceError('An ingestion with this idempotency key is already claimed.', 'INGEST_IN_PROGRESS', 409);
+  }
   const runId = run.id;
+  const attemptToken = run.attemptToken;
+  if (!attemptToken) throw new Error('Created ingestion run has no attempt token');
+  const controller = new AbortController();
+  const updateRun = async (updates: Parameters<typeof repository.updateIngestionRun>[2]) => {
+    controller.signal.throwIfAborted();
+    const updated = await repository.updateIngestionRun(runId, attemptToken, updates);
+    if (!updated && updates.status !== 'failed') {
+      throw new RagServiceError('This ingestion attempt was superseded by a retry.', 'INGEST_ATTEMPT_SUPERSEDED', 409);
+    }
+  };
+  const attempt = {
+    id: runId,
+    signal: controller.signal,
+    revision: request.type === "all" ? undefined : request.sourceRevision,
+  };
+  const leaseHeartbeat = setInterval(async () => {
+    try {
+      if (!await repository.refreshIngestionRunLease(runId, attemptToken)) {
+        controller.abort(new RagServiceError("Ingestion lease was lost.", "INGEST_ATTEMPT_SUPERSEDED", 409));
+      }
+    } catch {
+      controller.abort(new RagServiceError("Cannot renew ingestion lease.", "INGEST_LEASE_UNAVAILABLE", 503));
+    }
+  }, 60_000);
+  leaseHeartbeat.unref?.();
 
   try {
+    if (request.type === "delete") {
+      if (!request.documentId || !request.sourceType || !request.sourceRevision) {
+        throw new RagServiceError(
+          "documentId, sourceType, and sourceRevision are required for deletion.",
+          "INGEST_REQUEST_INVALID",
+          400,
+        );
+      }
+      await repository.removeDocument({
+        sourceType: request.sourceType,
+        sourceRef: request.documentId,
+        sourceRevision: request.sourceRevision,
+      });
+      await updateRun({ status: "completed", chunksWritten: 0 });
+      return { success: true, chunksIngested: 0, source: `${request.sourceType}:${request.documentId}` };
+    }
+
     if (request.type === "knowledge") {
       if (!request.documentId) {
         throw new RagServiceError(
@@ -346,8 +436,10 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
         );
       }
       const doc = await adminClient.getKnowledgeDocById(request.documentId);
-      const result = await ingestKnowledgeDoc(doc, runId);
-      await repository.updateIngestionRun(runId, {
+      // Older Admin images return only updatedAt for this endpoint.
+      const sourceRevision = doc.sourceRevision === undefined ? doc.updatedAt : doc.sourceRevision;
+      const result = await ingestKnowledgeDoc({ ...doc, sourceRevision }, attempt);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -371,8 +463,8 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
           400,
         );
       }
-      const result = await ingestProject(project, runId);
-      await repository.updateIngestionRun(runId, {
+      const result = await ingestProject(project, attempt);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -381,8 +473,8 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
 
     if (request.type === "about") {
       const export_ = await adminClient.getContentExport();
-      const result = await ingestAbout(export_, runId);
-      await repository.updateIngestionRun(runId, {
+      const result = await ingestAbout(export_, attempt);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -406,8 +498,8 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
           400,
         );
       }
-      const result = await ingestBlog(blog, runId);
-      await repository.updateIngestionRun(runId, {
+      const result = await ingestBlog(blog, attempt);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -416,54 +508,69 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
 
     let totalChunks = 0;
     const export_ = await adminClient.getContentExport();
+    // Reject incomplete snapshots before writing any part of a bulk export.
+    for (const item of [export_.aboutMe, ...export_.projects, ...export_.knowledgeDocs, ...export_.blogs]) {
+      revisionMillis(item.sourceRevision);
+    }
     const errors: string[] = [];
 
     try {
-      const aboutResult = await ingestAbout(export_, runId);
+      const aboutResult = await ingestAbout(export_, attempt);
       totalChunks += aboutResult.chunksWritten;
     } catch (err) {
+      attempt.signal.throwIfAborted();
       errors.push(`about:${err}`);
     }
 
     for (const project of export_.projects) {
       try {
-        const projectResult = await ingestProject(project, runId);
+        const projectResult = await ingestProject(project, attempt);
         totalChunks += projectResult.chunksWritten;
       } catch (err) {
+        attempt.signal.throwIfAborted();
         errors.push(`project:${project.slug}:${err}`);
       }
     }
 
     for (const doc of export_.knowledgeDocs) {
       try {
-        const knowledgeResult = await ingestKnowledgeDoc(doc, runId);
+        const knowledgeResult = await ingestKnowledgeDoc(doc, attempt);
         totalChunks += knowledgeResult.chunksWritten;
       } catch (err) {
+        attempt.signal.throwIfAborted();
         errors.push(`knowledge:${doc.id}:${err}`);
       }
     }
 
     for (const blog of export_.blogs) {
       try {
-        const blogResult = await ingestBlog(blog, runId);
+        const blogResult = await ingestBlog(blog, attempt);
         totalChunks += blogResult.chunksWritten;
       } catch (err) {
+        attempt.signal.throwIfAborted();
         errors.push(`blog:${blog.id}:${err}`);
       }
     }
 
     const status = errors.length > 0 ? "partial" : "completed";
-    await repository.updateIngestionRun(runId, {
+    await updateRun({
       status,
       chunksWritten: totalChunks,
       errorMessage: errors.length > 0 ? errors.join("; ") : null,
     });
-    return { success: true, chunksIngested: totalChunks, source: "all" };
+    if (status === "completed") {
+      return { success: true, chunksIngested: totalChunks, source: "all" };
+    }
   } catch (err) {
-    await repository.updateIngestionRun(runId, {
+    await repository.updateIngestionRun(runId, attemptToken, {
       status: "failed",
       errorMessage: err instanceof Error ? err.message : String(err),
     });
     throw err;
+  } finally {
+    clearInterval(leaseHeartbeat);
   }
+
+  // Keep the partial run and item diagnostics intact for a same-key retry.
+  throw new RagServiceError("Some documents could not be indexed. Retry the ingestion.", "INGEST_PARTIAL", 502);
 }

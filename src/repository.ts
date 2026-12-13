@@ -1,4 +1,6 @@
+import { isTimestampRevision } from "@naufalrf/contracts";
 import { sql } from "./db";
+import type { Sql } from "./db";
 import type { ChunkWritePayload, RetrievedChunk } from "./types";
 
 function formatEmbedding(values: number[]): string {
@@ -94,131 +96,224 @@ interface DocRow {
   metadata: Record<string, unknown>;
   content_hash: string | null;
   content_excerpt: string | null;
+  source_revision: string;
   last_ingested_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
-export async function upsertDocument(params: {
-  sourceType: string;
-  sourceRef: string;
-  title: string;
-  visibility: string;
-  sensitivity: string;
-  storageKey: string | null;
-  mimeType: string | null;
-  tags: string[];
-  metadata: Record<string, unknown>;
-  contentHash: string | null;
-  contentExcerpt: string | null;
-}): Promise<DocRow> {
-  const existing = await sql<DocRow[]>`
-    SELECT id FROM rag.documents
-    WHERE source_type = ${params.sourceType} AND source_ref = ${params.sourceRef}
-  `;
+function requireSourceRevision(value: string) {
+  if (typeof value !== "string" || !isTimestampRevision(value)) {
+    throw new Error("Document write requires a valid source revision");
+  }
+}
 
-  if (existing.length === 0) {
-    const rows = await sql<DocRow[]>`
+export async function replaceDocument(
+  params: {
+    sourceType: string;
+    sourceRef: string;
+    title: string;
+    visibility: string;
+    sensitivity: string;
+    storageKey: string | null;
+    mimeType: string | null;
+    tags: string[];
+    metadata: Record<string, unknown>;
+    contentHash: string | null;
+    contentExcerpt: string | null;
+    sourceRevision: string;
+    chunks: ChunkWritePayload[];
+  },
+  database: Sql = sql,
+): Promise<DocRow | null> {
+  requireSourceRevision(params.sourceRevision);
+  for (const chunk of params.chunks) {
+    if (chunk.embedding.length === 0) {
+      throw new Error(
+        `replaceDocument: chunk ${chunk.chunkIndex} for ${params.sourceType}:${params.sourceRef} has an empty embedding`,
+      );
+    }
+  }
+
+  return database.begin(async (tx) => {
+    const rows = await tx<DocRow[]>`
       INSERT INTO rag.documents (
         source_type, source_ref, title, visibility, sensitivity,
-        storage_key, mime_type, tags, metadata, content_hash, content_excerpt, status
+        storage_key, mime_type, tags, metadata, content_hash, content_excerpt, source_revision, status
       ) VALUES (
         ${params.sourceType}, ${params.sourceRef}, ${params.title},
         ${params.visibility}, ${params.sensitivity},
         ${params.storageKey}, ${params.mimeType},
-        ${sql.json(params.tags)}, ${sql.json(params.metadata as Record<string, string | number | boolean | null>)},
-        ${params.contentHash}, ${params.contentExcerpt}, 'ready'
-      ) RETURNING *
+        ${database.json(params.tags)}, ${database.json(
+          params.metadata as Record<string, string | number | boolean | null>,
+        )},
+        ${params.contentHash}, ${params.contentExcerpt},
+        ${params.sourceRevision}::timestamptz, 'ready'
+      )
+      ON CONFLICT (source_type, source_ref) DO UPDATE SET
+        title = EXCLUDED.title,
+        visibility = EXCLUDED.visibility,
+        sensitivity = EXCLUDED.sensitivity,
+        storage_key = EXCLUDED.storage_key,
+        mime_type = EXCLUDED.mime_type,
+        tags = EXCLUDED.tags,
+        metadata = EXCLUDED.metadata,
+        content_hash = EXCLUDED.content_hash,
+        content_excerpt = EXCLUDED.content_excerpt,
+        source_revision = EXCLUDED.source_revision,
+        updated_at = now()
+      WHERE rag.documents.source_revision < EXCLUDED.source_revision
+      RETURNING *
     `;
-    return rows[0]!;
-  }
+    const document = rows[0];
+    if (!document) return null;
+    await tx`DELETE FROM rag.chunks WHERE document_id = ${document.id}`;
 
-  const docId = existing[0]!.id;
-  const rows = await sql<DocRow[]>`
-    UPDATE rag.documents SET
-      title = ${params.title},
-      visibility = ${params.visibility},
-      sensitivity = ${params.sensitivity},
-      storage_key = ${params.storageKey},
-      mime_type = ${params.mimeType},
-      tags = ${sql.json(params.tags)},
-      metadata = ${sql.json(params.metadata as Record<string, string | number | boolean | null>)},
-      content_hash = ${params.contentHash},
-      content_excerpt = ${params.contentExcerpt},
-      updated_at = now()
-    WHERE id = ${docId}
-    RETURNING *
-  `;
-  return rows[0]!;
-}
-
-export async function replaceChunks(
-  documentId: string,
-  chunks: ChunkWritePayload[],
-): Promise<void> {
-  await sql`DELETE FROM rag.chunks WHERE document_id = ${documentId}`;
-
-  for (const chunk of chunks) {
-    if (chunk.embedding.length === 0) {
-      throw new Error(
-        `replaceChunks: chunk ${chunk.chunkIndex} for document ${documentId} has an empty embedding`,
+    for (const chunk of params.chunks) {
+      const embStr = formatEmbedding(chunk.embedding);
+      const metadataValue = asJsonValue(chunk.metadata);
+      await tx.unsafe(
+        `INSERT INTO rag.chunks (
+          id, document_id, chunk_index, source_type, source_ref,
+          visibility, content, contextual_content, token_count, checksum, metadata, embedding, created_at
+        ) VALUES (
+          gen_random_uuid(), $1, $2,
+          $3, $4, $5,
+          $6, $7, $8,
+          $9, $10::jsonb, $11::vector, now()
+        )`,
+        [
+          document.id,
+          chunk.chunkIndex,
+          chunk.sourceType,
+          chunk.sourceRef,
+          chunk.visibility,
+          chunk.content,
+          chunk.content,
+          chunk.tokenCount,
+          chunk.checksum,
+          metadataValue,
+          embStr,
+        ],
       );
     }
-    const embStr = formatEmbedding(chunk.embedding);
-    const metadataValue = asJsonValue(chunk.metadata);
-    await sql.unsafe(
-      `INSERT INTO rag.chunks (
-        id, document_id, chunk_index, source_type, source_ref,
-        visibility, content, contextual_content, token_count, checksum, metadata, embedding, created_at
-      ) VALUES (
-        gen_random_uuid(), $1, $2,
-        $3, $4, $5,
-        $6, $7, $8,
-        $9, $10::jsonb, $11::vector, now()
-      )`,
-      [
-        documentId,
-        chunk.chunkIndex,
-        chunk.sourceType,
-        chunk.sourceRef,
-        chunk.visibility,
-        chunk.content,
-        chunk.content,
-        chunk.tokenCount,
-        chunk.checksum,
-        metadataValue,
-        embStr,
-      ],
-    );
-  }
 
-  await sql`
-    UPDATE rag.documents SET status = 'ready', last_ingested_at = now()
-    WHERE id = ${documentId}
+    await tx`
+      UPDATE rag.documents SET status = 'ready', last_ingested_at = now()
+      WHERE id = ${document.id}
+    `;
+    return document;
+  });
+}
+
+export async function hasReadyDocument(
+  sourceType: string,
+  sourceRef: string,
+  sourceRevision: string,
+  contentHash: string,
+  database: Sql = sql,
+): Promise<boolean> {
+  const rows = await database`
+    SELECT 1 FROM rag.documents
+    WHERE source_type = ${sourceType} AND source_ref = ${sourceRef}
+      AND source_revision = ${sourceRevision}::timestamptz
+      AND status = 'ready' AND content_hash = ${contentHash}
   `;
+  return rows.length > 0;
+}
+
+export async function removeDocument(params: {
+  sourceType: string;
+  sourceRef: string;
+  sourceRevision: string;
+}, database: Sql = sql): Promise<void> {
+  requireSourceRevision(params.sourceRevision);
+  await database.begin(async (tx) => {
+    const rows = await tx<{ id: string }[]>`
+      INSERT INTO rag.documents (
+        source_type, source_ref, title, visibility, sensitivity, tags, status, source_revision
+      ) VALUES (
+        ${params.sourceType}, ${params.sourceRef}, 'Deleted source', 'private',
+        'normal', '[]'::jsonb, 'deleted', ${params.sourceRevision}::timestamptz
+      )
+      ON CONFLICT (source_type, source_ref) DO UPDATE SET
+        title = 'Deleted source', visibility = 'private', sensitivity = 'normal',
+        storage_key = NULL, mime_type = NULL, tags = EXCLUDED.tags, metadata = '{}',
+        content_hash = NULL, content_excerpt = NULL,
+        status = 'deleted', source_revision = EXCLUDED.source_revision, updated_at = now()
+      WHERE rag.documents.source_revision < EXCLUDED.source_revision
+      RETURNING id
+    `;
+    if (rows[0]) await tx`DELETE FROM rag.chunks WHERE document_id = ${rows[0].id}`;
+  });
 }
 
 export async function createIngestionRun(
   triggerType: string,
   requestPayload: Record<string, unknown>,
-): Promise<{ id: string }> {
-  const rows = await sql<{ id: string }[]>`
-    INSERT INTO rag.ingestion_runs (trigger_type, request_payload, status)
-    VALUES (${triggerType}, ${sql.json(requestPayload as never)}, 'pending')
-    RETURNING id
+  idempotencyKey?: string,
+  database: Sql = sql,
+): Promise<{ id: string; status: string; attemptToken: string | null; created: boolean; operationMatches: boolean }> {
+  const attemptToken = crypto.randomUUID();
+  if (!idempotencyKey) {
+    const rows = await database<{ id: string; status: string; attempt_token: string }[]>`
+      INSERT INTO rag.ingestion_runs (trigger_type, request_payload, attempt_token, status)
+      VALUES (${triggerType}, ${database.json(requestPayload as never)}, ${attemptToken}, 'pending')
+      RETURNING id, status, attempt_token
+    `;
+    return { id: rows[0]!.id, status: rows[0]!.status, attemptToken: rows[0]!.attempt_token, created: true, operationMatches: true };
+  }
+
+  const inserted = await database<{ id: string; status: string; attempt_token: string }[]>`
+    INSERT INTO rag.ingestion_runs (trigger_type, request_payload, idempotency_key, attempt_token, status)
+    VALUES (${triggerType}, ${database.json(requestPayload as never)}, ${idempotencyKey}, ${attemptToken}, 'pending')
+    ON CONFLICT (idempotency_key) DO UPDATE SET
+      trigger_type = EXCLUDED.trigger_type,
+      request_payload = EXCLUDED.request_payload,
+      attempt_token = EXCLUDED.attempt_token,
+      status = 'pending',
+      chunks_written = 0,
+      error_message = NULL,
+      started_at = now(),
+      completed_at = NULL
+    WHERE rag.ingestion_runs.trigger_type = EXCLUDED.trigger_type
+      AND rag.ingestion_runs.request_payload = EXCLUDED.request_payload
+      AND (
+        rag.ingestion_runs.status IN ('failed', 'partial')
+        OR (rag.ingestion_runs.status = 'pending' AND rag.ingestion_runs.started_at < now() - interval '3 minutes')
+      )
+    RETURNING id, status, attempt_token
   `;
-  return rows[0]!;
+  if (inserted[0]) {
+    return {
+      id: inserted[0].id,
+      status: inserted[0].status,
+      attemptToken: inserted[0].attempt_token,
+      created: true,
+      operationMatches: true,
+    };
+  }
+
+  const existing = await database<{ id: string; status: string; operation_matches: boolean }[]>`
+    SELECT id, status,
+      trigger_type = ${triggerType} AND request_payload = ${database.json(requestPayload as never)} AS operation_matches
+    FROM rag.ingestion_runs WHERE idempotency_key = ${idempotencyKey}
+  `;
+  if (!existing[0]) throw new Error('Idempotent ingestion run disappeared');
+  return { ...existing[0], attemptToken: null, created: false, operationMatches: existing[0].operation_matches };
 }
 
 export async function updateIngestionRun(
   runId: string,
+  attemptToken: string,
   updates: {
     status: string;
     documentId?: string | null;
     chunksWritten?: number | null;
     errorMessage?: string | null;
   },
-): Promise<void> {
+  database: Sql = sql,
+): Promise<boolean> {
   const setClauses: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
@@ -243,11 +338,26 @@ export async function updateIngestionRun(
     setClauses.push(`completed_at = now()`);
   }
 
-  vals.push(runId);
-  await sql.unsafe(
-    `UPDATE rag.ingestion_runs SET ${setClauses.join(", ")} WHERE id = $${idx}`,
+  setClauses.push(`attempt_token = $${idx++}`);
+  vals.push(attemptToken, runId, attemptToken);
+  const rows = await database.unsafe<{ id: string }[]>(
+    `UPDATE rag.ingestion_runs SET ${setClauses.join(", ")} WHERE id = $${idx} AND attempt_token = $${idx + 1} RETURNING id`,
     vals as never[],
   );
+  return rows.length > 0;
+}
+
+export async function refreshIngestionRunLease(
+  runId: string,
+  attemptToken: string,
+  database: Sql = sql,
+): Promise<boolean> {
+  const rows = await database<{ id: string }[]>`
+    UPDATE rag.ingestion_runs SET started_at = now()
+    WHERE id = ${runId} AND attempt_token = ${attemptToken} AND status = 'pending'
+    RETURNING id
+  `;
+  return rows.length > 0;
 }
 
 export async function searchChunksHybrid(

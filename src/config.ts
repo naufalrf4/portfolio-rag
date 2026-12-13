@@ -18,8 +18,10 @@ const envBool = (key: string): boolean => {
   return raw === "true" || raw === "1";
 };
 
+const appEnv = env("APP_ENV", env("NODE_ENV", "development"));
+
 export const config = {
-  appEnv: env("APP_ENV", "development"),
+  appEnv,
   host: env("HOST", "0.0.0.0"),
   port: envInt("PORT", 3005),
   logLevel: env("LOG_LEVEL", "INFO"),
@@ -54,7 +56,7 @@ export const config = {
   ingestionBatchSize: envInt("INGESTION_BATCH_SIZE", 32),
   retrievalLimit: envInt("RETRIEVAL_LIMIT", 5),
   chatHistoryLimit: envInt("CHAT_HISTORY_LIMIT", 6),
-  isProduction: env("APP_ENV", "development").toLowerCase() === "production",
+  isProduction: appEnv.toLowerCase() === "production",
 } as const;
 
 if (config.chunkOverlapTokens >= config.chunkTargetTokens) {
