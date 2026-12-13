@@ -128,6 +128,12 @@ repositoryTests("RAG document replacement transaction", () => {
   test("a delete received before the first insert keeps array tags on the tombstone", async () => {
     const missing = `${sourceRef}-absent`;
     try {
+      for (const sourceRevision of ["infinity", "-infinity", "2026-12-13T00:00:00"]) {
+        await expect(removeDocument({ sourceType: base.sourceType, sourceRef: missing, sourceRevision }, testSql!))
+          .rejects.toThrow("requires a valid source revision");
+      }
+      const none = await testSql!`SELECT id FROM rag.documents WHERE source_type = ${base.sourceType} AND source_ref = ${missing}`;
+      expect(none).toHaveLength(0);
       await removeDocument({ sourceType: base.sourceType, sourceRef: missing, sourceRevision: base.sourceRevision }, testSql!);
       const [row] = await testSql!`
         SELECT status, tags FROM rag.documents WHERE source_type = ${base.sourceType} AND source_ref = ${missing}

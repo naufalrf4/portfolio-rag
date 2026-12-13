@@ -209,9 +209,21 @@ async function doFetchLlmConfigFromAdmin(
   }
 }
 
-export async function resolveLlmConfig(): Promise<FullLlmConfig> {
+function checkFallback(error: unknown, production: boolean) {
+  if (!production) return;
+  if (error instanceof RagServiceError) {
+    if (error.code === "ADMIN_LLM_CONFIG_NOT_FOUND") return;
+    throw error;
+  }
+  throw new RagServiceError("Admin LLM configuration is unavailable.", "ADMIN_LLM_CONFIG_UNAVAILABLE", 503);
+}
+
+export async function resolveLlmConfig(
+  loadAdminConfig: () => Promise<AdminLlmConfigResponse> = fetchLlmConfigFromAdmin,
+  isProduction = config.isProduction,
+): Promise<FullLlmConfig> {
   try {
-    const admin = await fetchLlmConfigFromAdmin();
+    const admin = await loadAdminConfig();
     const main: LlmSlotConfig = {
       provider: admin.main.provider as LlmSlotConfig["provider"],
       baseUrl: admin.main.baseUrl,
@@ -239,9 +251,8 @@ export async function resolveLlmConfig(): Promise<FullLlmConfig> {
     }
     return result;
   } catch (err) {
-    logger.warn(
-      `[LLM Config] Admin API unavailable (${String(err)}), falling back to env vars.`,
-    );
+    checkFallback(err, isProduction);
+    logger.warn("[LLM Config] Using environment settings for local development or first-time setup.");
     return buildEnvFallbackConfig();
   }
 }
@@ -267,14 +278,7 @@ export async function resolveAgentConfig(
     return DEFAULT_AGENT_CONFIG;
   } catch (err) {
     logger.warn(`[Agent Config] Admin configuration could not be used: ${String(err)}.`);
-    if (isProduction && !(err instanceof RagServiceError && err.code === "ADMIN_LLM_CONFIG_NOT_FOUND")) {
-      if (err instanceof RagServiceError) throw err;
-      throw new RagServiceError(
-        "Admin agent configuration is unavailable.",
-        "ADMIN_LLM_CONFIG_UNAVAILABLE",
-        503,
-      );
-    }
+    checkFallback(err, isProduction);
     return DEFAULT_AGENT_CONFIG;
   }
 }

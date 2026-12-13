@@ -102,6 +102,12 @@ interface DocRow {
   updated_at: string;
 }
 
+function requireSourceRevision(value: string) {
+  if (typeof value !== "string" || !isTimestampRevision(value)) {
+    throw new Error("Document write requires a valid source revision");
+  }
+}
+
 export async function replaceDocument(
   params: {
     sourceType: string;
@@ -120,9 +126,7 @@ export async function replaceDocument(
   },
   database: Sql = sql,
 ): Promise<DocRow | null> {
-  if (typeof params.sourceRevision !== "string" || !isTimestampRevision(params.sourceRevision)) {
-    throw new Error("replaceDocument requires a valid source revision");
-  }
+  requireSourceRevision(params.sourceRevision);
   for (const chunk of params.chunks) {
     if (chunk.embedding.length === 0) {
       throw new Error(
@@ -223,6 +227,7 @@ export async function removeDocument(params: {
   sourceRef: string;
   sourceRevision: string;
 }, database: Sql = sql): Promise<void> {
+  requireSourceRevision(params.sourceRevision);
   await database.begin(async (tx) => {
     const rows = await tx<{ id: string }[]>`
       INSERT INTO rag.documents (

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   DEFAULT_AGENT_CONFIG,
   resolveAgentConfig,
+  resolveLlmConfig,
   readAdminLlmConfig,
   type AgentConfig,
 } from "./llm-config-service";
@@ -21,6 +22,38 @@ function adminResponse(agentConfig: unknown) {
     agentConfig: agentConfig as AgentConfig,
   };
 }
+
+describe("resolveLlmConfig", () => {
+  it("preserves the configured model and rejects production fallback on malformed data or an outage", async () => {
+    const data = adminResponse(disabledBookingConfig);
+    const saved = await resolveLlmConfig(async () => data, true);
+    expect(saved.embedding.model).toBe(data.embedding.model);
+    for (const broken of [{ main: {} }, { embedding: {} }, { fallback: "bad" }]) {
+      await expect(resolveLlmConfig(
+        async () => readAdminLlmConfig({ success: true, data: { ...data, ...broken } }), true,
+      )).rejects.toMatchObject({ code: "ADMIN_LLM_CONFIG_ERROR" });
+    }
+    await expect(resolveLlmConfig(async () => { throw new Error("offline"); }, true))
+      .rejects.toMatchObject({ code: "ADMIN_LLM_CONFIG_UNAVAILABLE", statusCode: 503 });
+  });
+
+  it("only permits production provider fallback for explicit initial setup, even with an environment key", () => {
+    const result = Bun.spawnSync({
+      cmd: [process.execPath, "--no-env-file", "-e", `
+        import { readAdminLlmConfig, resolveLlmConfig } from "./llm-config-service";
+        const load = (data) => async () => readAdminLlmConfig({success:true, data});
+        const invalid = await resolveLlmConfig(load({})).catch(error => error.code);
+        const setup = await resolveLlmConfig(load(null));
+        const dev = await resolveLlmConfig(load({}), false);
+        console.log(JSON.stringify([invalid, setup.embedding.model, dev.embedding.model]));
+      `],
+      cwd: import.meta.dir,
+      env: { APP_ENV: "production", OPENAI_API_KEY: "test", EMBEDDING_MODEL: "fixture" },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toContain('["ADMIN_LLM_CONFIG_ERROR","fixture","fixture"]');
+  });
+});
 
 describe("resolveAgentConfig", () => {
   it("only treats an explicit successful null response as first-time setup", async () => {

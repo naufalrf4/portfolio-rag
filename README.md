@@ -8,7 +8,7 @@ Use a disposable loopback PostgreSQL database with `test` in its name and the Ad
 
 ## Production configuration
 
-The production image explicitly sets `APP_ENV=production` and `NODE_ENV=production`. Outside the image, a nonempty `APP_ENV` takes precedence, then `NODE_ENV`, then development. Previously an image with only `NODE_ENV=production` could run with development defaults. Verify the effective environment, service credentials, Admin configuration endpoint and provider slots before enabling traffic. Production rejects unreadable or malformed configuration. Only a successful response with explicit null data signals initial setup. Never set the production stack to development to bypass a failed check.
+The production image explicitly sets `APP_ENV=production` and `NODE_ENV=production`. Outside the image, a nonempty `APP_ENV` takes precedence, then `NODE_ENV`, then development. Previously an image with only `NODE_ENV=production` could run with development defaults. Verify the effective environment, service credentials, Admin configuration endpoint and provider slots before enabling traffic. In production, both the provider and agent configuration readers reject malformed responses and outages. A successful response with explicit null data signals initial setup. Only then can production use the environment model settings and `OPENAI_API_KEY`, if configured, along with initial agent defaults. Local development can also use environment settings during an outage. The separate legacy JEv key lookup remains available when Admin supplies no key. Never set the production stack to development to bypass a failed check.
 
 ## Ingestion compatibility
 
