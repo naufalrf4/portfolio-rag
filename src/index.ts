@@ -11,6 +11,7 @@ import { RagServiceError } from "./errors";
 import { executeSubmitGuestbook, executeSendMessage, executeCreateBooking } from "./agentic-tools";
 import { checkRateLimit, getRateLimitHeaders } from "./rate-limiter";
 import { fetchLlmConfigFromAdmin } from "./llm-config-service";
+import { isTimestampRevision } from "./source-revision";
 
 const app = new Hono();
 
@@ -328,8 +329,7 @@ app.post("/ingest", async (c) => {
   }
   if (
     ingestRequest.sourceRevision !== undefined &&
-    !/^\d+$/.test(ingestRequest.sourceRevision) &&
-    !Number.isFinite(Date.parse(ingestRequest.sourceRevision))
+    !isTimestampRevision(ingestRequest.sourceRevision)
   ) {
     throw new RagServiceError("sourceRevision must be a valid revision.", "INVALID_INGEST_REQUEST", 400);
   }
