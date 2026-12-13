@@ -17,7 +17,8 @@ export function isTimestampRevision(value: string): boolean {
 
   const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  return day >= 1 && day <= daysInMonth[month - 1]! && Number.isFinite(Date.parse(value));
+  // PostgreSQL accepts hour-only offsets after either separator. Date.parse is inconsistent here.
+  return day >= 1 && day <= daysInMonth[month - 1]!;
 }
 
 
