@@ -5,3 +5,7 @@ Standalone Bun/Hono retrieval service. Build with `bun install --frozen-lockfile
 A full ingestion with failed items records a partial run and returns HTTP 502 (`INGEST_PARTIAL`). Retry the same request with the same idempotency key. Only one retry can acquire the run at a time. A later failure or partial result allows another retry. The full export is read again, and revision checks protect previously indexed documents. A knowledge acknowledgement can be retried only for the same ready revision and content. Admin checks the revision again before updating its indexed flag.
 
 Repository transaction tests use a disposable loopback PostgreSQL database named with `test` and its Admin migrations applied: `RAG_REPOSITORY_TEST_DATABASE_URL=postgres://127.0.0.1:5432/portfolio_test bun test`. Missing database configuration skips only the PostgreSQL-backed tests and prints a clear reason.
+
+## Production configuration
+
+The production image explicitly sets `APP_ENV=production` and `NODE_ENV=production`. Outside the image, a nonempty `APP_ENV` takes precedence, then `NODE_ENV`, then development. Previously an image with only `NODE_ENV=production` could run with development defaults. Verify the effective environment, service credentials, Admin configuration endpoint and provider slots before enabling traffic. Production rejects unreadable or malformed configuration. Only a successful response with explicit null data signals initial setup. Never set the production stack to development to bypass a failed check.
