@@ -1,3 +1,4 @@
+import { isTimestampRevision } from "@naufalrf/contracts";
 import * as adminClient from "./admin-client";
 import { config } from "./config";
 import { embedTexts } from "./embedding";
@@ -187,15 +188,31 @@ async function ingestTextDocument(params: {
   return { chunksWritten: saved ? chunkRows.length : 0, source, contentHash };
 }
 
+function revisionMillis(value: string): number {
+  // PostgreSQL accepts a space separator and +07 or +0700. Parse one ISO shape on Bun.
+  const millis = typeof value === "string" && isTimestampRevision(value)
+    ? Date.parse(value.replace(" ", "T").replace(/([+-]\d{2})$/, "$1:00").replace(/([+-]\d{2})(\d{2})$/, "$1:$2"))
+    : NaN;
+  if (!Number.isFinite(millis)) {
+    throw new RagServiceError("Invalid knowledge revision from Admin.", "INVALID_KNOWLEDGE_REVISION", 502);
+  }
+  return millis;
+}
+
 async function ingestKnowledgeDoc(
   doc: { id: string; filename: string; content: string; indexed: boolean; updatedAt?: string },
   runId: string,
   sourceRevision?: string | undefined,
 ): Promise<{ chunksWritten: number; source: string }> {
   const revision = sourceRevision ?? doc.updatedAt;
-  if (sourceRevision && doc.updatedAt && Date.parse(sourceRevision) < Date.parse(doc.updatedAt)) {
-    // A delayed event must not label newer Admin content with the older revision.
-    return { chunksWritten: 0, source: `knowledge:${doc.id}` };
+  if (doc.updatedAt !== undefined && sourceRevision !== undefined) {
+    const eventTime = revisionMillis(sourceRevision);
+    const contentTime = revisionMillis(doc.updatedAt);
+    // Only the matching version may write. A newer event needs a fresh Admin read.
+    if (eventTime < contentTime) return { chunksWritten: 0, source: `knowledge:${doc.id}` };
+    if (eventTime > contentTime) {
+      throw new RagServiceError("Knowledge revision is not available yet.", "KNOWLEDGE_REVISION_PENDING", 502);
+    }
   }
   const result = await ingestTextDocument({
     sourceType: "knowledge",

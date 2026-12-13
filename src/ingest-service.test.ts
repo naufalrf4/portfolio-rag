@@ -38,17 +38,34 @@ test("partial bulk ingestion returns a retryable error without overwriting item 
   });
 });
 
-test("an old event never writes or confirms newer Admin content", async () => {
+test.each([
+  [revision, "2026-12-13 07:00:00.001+07"],
+  ["2026-12-13T07:00:00.000+07", "2026-12-13T00:00:00.001Z"],
+  ["2026-12-12 17:00:00-0700", "2026-12-13T07:00:00.001+07"],
+])("an old event %s never writes or confirms newer Admin content %s", async (event, updatedAt) => {
   setup();
   spyOn(admin, "getKnowledgeDocById").mockResolvedValue({
     id: "doc", filename: "doc.txt", content: "new", indexed: false,
-    updatedAt: "2026-12-13 07:00:00.001+07",
+    updatedAt,
   });
   const confirm = spyOn(admin, "markKnowledgeDocIndexed").mockResolvedValue(true);
-  const result = await ingest({ type: "knowledge", documentId: "doc", sourceRevision: revision });
+  const result = await ingest({ type: "knowledge", documentId: "doc", sourceRevision: event });
   expect(result.chunksIngested).toBe(0);
   expect(repository.replaceDocument).not.toHaveBeenCalled();
   expect(confirm).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["2026-12-12T23:59:59.999Z", "KNOWLEDGE_REVISION_PENDING"],
+  ["invalid", "INVALID_KNOWLEDGE_REVISION"],
+])("a mismatched Admin revision %s fails before writing", async (updatedAt, code) => {
+  setup();
+  spyOn(admin, "getKnowledgeDocById").mockResolvedValue({
+    id: "doc", filename: "doc.txt", content: "old", indexed: false, updatedAt,
+  });
+  await expect(ingest({ type: "knowledge", documentId: "doc", sourceRevision: revision }))
+    .rejects.toMatchObject({ code, statusCode: 502 });
+  expect(repository.replaceDocument).not.toHaveBeenCalled();
 });
 
 test("only an exact ready replay can retry a lost knowledge acknowledgement", async () => {
