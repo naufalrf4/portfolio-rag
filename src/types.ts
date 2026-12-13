@@ -152,6 +152,7 @@ interface ChatLogMessage {
 
 interface ContentExport {
   aboutMe: {
+    sourceRevision: string;
     bio: string;
     skills: Array<string | { name: string; level: number; category: string }>;
     experience: Array<{
@@ -167,6 +168,7 @@ interface ContentExport {
     freelanceProfile?: FreelanceProfile;
   };
   projects: Array<{
+    sourceRevision: string;
     title: string;
     slug: string;
     summary: string;
@@ -175,8 +177,15 @@ interface ContentExport {
     techStack: string[];
     contexts?: Array<{ title: string; content: string }>;
   }>;
-  knowledgeDocs: Array<{ id: string; filename: string; content: string; indexed: boolean }>;
+  knowledgeDocs: Array<{
+    id: string;
+    filename: string;
+    content: string;
+    indexed: boolean;
+    sourceRevision: string;
+  }>;
   blogs: Array<{
+    sourceRevision: string;
     id: string;
     url: string;
     title: string;

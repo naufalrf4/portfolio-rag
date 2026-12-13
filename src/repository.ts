@@ -224,48 +224,59 @@ export async function createIngestionRun(
   triggerType: string,
   requestPayload: Record<string, unknown>,
   idempotencyKey?: string,
-): Promise<{ id: string; status: string; created: boolean }> {
+): Promise<{ id: string; status: string; attemptToken: string | null; created: boolean }> {
+  const attemptToken = crypto.randomUUID();
   if (!idempotencyKey) {
-    const rows = await sql<{ id: string; status: string }[]>`
-      INSERT INTO rag.ingestion_runs (trigger_type, request_payload, status)
-      VALUES (${triggerType}, ${sql.json(requestPayload as never)}, 'pending')
-      RETURNING id, status
+    const rows = await sql<{ id: string; status: string; attempt_token: string }[]>`
+      INSERT INTO rag.ingestion_runs (trigger_type, request_payload, attempt_token, status)
+      VALUES (${triggerType}, ${sql.json(requestPayload as never)}, ${attemptToken}, 'pending')
+      RETURNING id, status, attempt_token
     `;
-    return { ...rows[0]!, created: true };
+    return { id: rows[0]!.id, status: rows[0]!.status, attemptToken: rows[0]!.attempt_token, created: true };
   }
 
-  const inserted = await sql<{ id: string; status: string }[]>`
-    INSERT INTO rag.ingestion_runs (trigger_type, request_payload, idempotency_key, status)
-    VALUES (${triggerType}, ${sql.json(requestPayload as never)}, ${idempotencyKey}, 'pending')
+  const inserted = await sql<{ id: string; status: string; attempt_token: string }[]>`
+    INSERT INTO rag.ingestion_runs (trigger_type, request_payload, idempotency_key, attempt_token, status)
+    VALUES (${triggerType}, ${sql.json(requestPayload as never)}, ${idempotencyKey}, ${attemptToken}, 'pending')
     ON CONFLICT (idempotency_key) DO UPDATE SET
       trigger_type = EXCLUDED.trigger_type,
       request_payload = EXCLUDED.request_payload,
+      attempt_token = EXCLUDED.attempt_token,
       status = 'pending',
       chunks_written = 0,
       error_message = NULL,
       started_at = now(),
       completed_at = NULL
     WHERE rag.ingestion_runs.status = 'failed'
-    RETURNING id, status
+      OR (rag.ingestion_runs.status = 'pending' AND rag.ingestion_runs.started_at < now() - interval '3 minutes')
+    RETURNING id, status, attempt_token
   `;
-  if (inserted[0]) return { ...inserted[0], created: true };
+  if (inserted[0]) {
+    return {
+      id: inserted[0].id,
+      status: inserted[0].status,
+      attemptToken: inserted[0].attempt_token,
+      created: true,
+    };
+  }
 
   const existing = await sql<{ id: string; status: string }[]>`
     SELECT id, status FROM rag.ingestion_runs WHERE idempotency_key = ${idempotencyKey}
   `;
   if (!existing[0]) throw new Error('Idempotent ingestion run disappeared');
-  return { ...existing[0], created: false };
+  return { ...existing[0], attemptToken: null, created: false };
 }
 
 export async function updateIngestionRun(
   runId: string,
+  attemptToken: string,
   updates: {
     status: string;
     documentId?: string | null;
     chunksWritten?: number | null;
     errorMessage?: string | null;
   },
-): Promise<void> {
+): Promise<boolean> {
   const setClauses: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
@@ -290,11 +301,22 @@ export async function updateIngestionRun(
     setClauses.push(`completed_at = now()`);
   }
 
-  vals.push(runId);
-  await sql.unsafe(
-    `UPDATE rag.ingestion_runs SET ${setClauses.join(", ")} WHERE id = $${idx}`,
+  setClauses.push(`attempt_token = $${idx++}`);
+  vals.push(attemptToken, runId, attemptToken);
+  const rows = await sql.unsafe<{ id: string }[]>(
+    `UPDATE rag.ingestion_runs SET ${setClauses.join(", ")} WHERE id = $${idx} AND attempt_token = $${idx + 1} RETURNING id`,
     vals as never[],
   );
+  return rows.length > 0;
+}
+
+export async function refreshIngestionRunLease(runId: string, attemptToken: string): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
+    UPDATE rag.ingestion_runs SET started_at = now()
+    WHERE id = ${runId} AND attempt_token = ${attemptToken} AND status = 'pending'
+    RETURNING id
+  `;
+  return rows.length > 0;
 }
 
 export async function searchChunksHybrid(

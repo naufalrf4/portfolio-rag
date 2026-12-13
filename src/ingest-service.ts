@@ -357,6 +357,18 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
     }
   }
   const runId = run.id;
+  const attemptToken = run.attemptToken;
+  if (!attemptToken) throw new Error('Created ingestion run has no attempt token');
+  const updateRun = async (updates: Parameters<typeof repository.updateIngestionRun>[2]) => {
+    const updated = await repository.updateIngestionRun(runId, attemptToken, updates);
+    if (!updated && updates.status !== 'failed') {
+      throw new RagServiceError('This ingestion attempt was superseded by a retry.', 'INGEST_ATTEMPT_SUPERSEDED', 409);
+    }
+  };
+  const leaseHeartbeat = setInterval(() => {
+    void repository.refreshIngestionRunLease(runId, attemptToken).catch(() => {});
+  }, 60_000);
+  leaseHeartbeat.unref?.();
 
   try {
     if (request.type === "delete") {
@@ -372,7 +384,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
         sourceRef: request.documentId,
         sourceRevision: request.sourceRevision,
       });
-      await repository.updateIngestionRun(runId, { status: "completed", chunksWritten: 0 });
+      await updateRun({ status: "completed", chunksWritten: 0 });
       return { success: true, chunksIngested: 0, source: `${request.sourceType}:${request.documentId}` };
     }
 
@@ -385,8 +397,8 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
         );
       }
       const doc = await adminClient.getKnowledgeDocById(request.documentId);
-      const result = await ingestKnowledgeDoc(doc, runId, request.sourceRevision);
-      await repository.updateIngestionRun(runId, {
+      const result = await ingestKnowledgeDoc(doc, runId, request.sourceRevision ?? doc.updatedAt);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -410,8 +422,8 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
           400,
         );
       }
-      const result = await ingestProject(project, runId, request.sourceRevision);
-      await repository.updateIngestionRun(runId, {
+      const result = await ingestProject(project, runId, request.sourceRevision ?? project.sourceRevision);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -420,8 +432,8 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
 
     if (request.type === "about") {
       const export_ = await adminClient.getContentExport();
-      const result = await ingestAbout(export_, runId, request.sourceRevision);
-      await repository.updateIngestionRun(runId, {
+      const result = await ingestAbout(export_, runId, request.sourceRevision ?? export_.aboutMe.sourceRevision);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -445,8 +457,8 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
           400,
         );
       }
-      const result = await ingestBlog(blog, runId, request.sourceRevision);
-      await repository.updateIngestionRun(runId, {
+      const result = await ingestBlog(blog, runId, request.sourceRevision ?? blog.sourceRevision);
+      await updateRun({
         status: "completed",
         chunksWritten: result.chunksWritten,
       });
@@ -458,7 +470,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
     const errors: string[] = [];
 
     try {
-      const aboutResult = await ingestAbout(export_, runId);
+      const aboutResult = await ingestAbout(export_, runId, export_.aboutMe.sourceRevision);
       totalChunks += aboutResult.chunksWritten;
     } catch (err) {
       errors.push(`about:${err}`);
@@ -466,7 +478,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
 
     for (const project of export_.projects) {
       try {
-        const projectResult = await ingestProject(project, runId);
+        const projectResult = await ingestProject(project, runId, project.sourceRevision);
         totalChunks += projectResult.chunksWritten;
       } catch (err) {
         errors.push(`project:${project.slug}:${err}`);
@@ -475,7 +487,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
 
     for (const doc of export_.knowledgeDocs) {
       try {
-        const knowledgeResult = await ingestKnowledgeDoc(doc, runId);
+        const knowledgeResult = await ingestKnowledgeDoc(doc, runId, doc.sourceRevision);
         totalChunks += knowledgeResult.chunksWritten;
       } catch (err) {
         errors.push(`knowledge:${doc.id}:${err}`);
@@ -484,7 +496,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
 
     for (const blog of export_.blogs) {
       try {
-        const blogResult = await ingestBlog(blog, runId);
+        const blogResult = await ingestBlog(blog, runId, blog.sourceRevision);
         totalChunks += blogResult.chunksWritten;
       } catch (err) {
         errors.push(`blog:${blog.id}:${err}`);
@@ -492,17 +504,19 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
     }
 
     const status = errors.length > 0 ? "partial" : "completed";
-    await repository.updateIngestionRun(runId, {
+    await updateRun({
       status,
       chunksWritten: totalChunks,
       errorMessage: errors.length > 0 ? errors.join("; ") : null,
     });
     return { success: true, chunksIngested: totalChunks, source: "all" };
   } catch (err) {
-    await repository.updateIngestionRun(runId, {
+    await repository.updateIngestionRun(runId, attemptToken, {
       status: "failed",
       errorMessage: err instanceof Error ? err.message : String(err),
     });
     throw err;
+  } finally {
+    clearInterval(leaseHeartbeat);
   }
 }

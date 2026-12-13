@@ -1,6 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import postgres from "postgres";
-import { createIngestionRun, removeDocument, replaceDocument, updateIngestionRun } from "./repository";
+import {
+  createIngestionRun,
+  refreshIngestionRunLease,
+  removeDocument,
+  replaceDocument,
+  updateIngestionRun,
+} from "./repository";
 import type { ChunkWritePayload } from "./types";
 
 const testDatabaseUrl = process.env.RAG_REPOSITORY_TEST_DATABASE_URL;
@@ -176,19 +182,40 @@ repositoryTests("RAG document replacement transaction", () => {
     expect(chunks[0]?.count).toBe("0");
   });
 
-  test("deduplicates an idempotency key and reopens only failed runs", async () => {
+  test("deduplicates keys, recovers stale runs, and fences superseded attempts", async () => {
     const key = `repository-test:${crypto.randomUUID()}`;
     const first = await createIngestionRun("knowledge", { test: true }, key);
     ingestionRunIds.push(first.id);
     const duplicate = await createIngestionRun("knowledge", { test: true }, key);
     expect(first.created).toBe(true);
-    expect(duplicate).toEqual({ id: first.id, status: "pending", created: false });
+    expect(duplicate).toMatchObject({ id: first.id, status: "pending", attemptToken: null, created: false });
 
-    await updateIngestionRun(first.id, { status: "failed", errorMessage: "retry me" });
+    expect(await updateIngestionRun(first.id, first.attemptToken!, { status: "failed", errorMessage: "retry me" })).toBe(true);
     const retry = await createIngestionRun("knowledge", { test: true }, key);
-    expect(retry).toEqual({ id: first.id, status: "pending", created: true });
-    await updateIngestionRun(first.id, { status: "completed", chunksWritten: 1 });
+    expect(retry).toMatchObject({ id: first.id, status: "pending", created: true });
+    expect(retry.attemptToken).not.toBe(first.attemptToken);
+    expect(await updateIngestionRun(first.id, first.attemptToken!, { status: "completed", chunksWritten: 1 })).toBe(false);
+    expect(await updateIngestionRun(first.id, retry.attemptToken!, { status: "completed", chunksWritten: 1 })).toBe(true);
     const completed = await createIngestionRun("knowledge", { test: true }, key);
-    expect(completed).toEqual({ id: first.id, status: "completed", created: false });
+    expect(completed).toMatchObject({ id: first.id, status: "completed", created: false });
+
+    const staleKey = `repository-stale-test:${crypto.randomUUID()}`;
+    const stale = await createIngestionRun("knowledge", { test: true }, staleKey);
+    ingestionRunIds.push(stale.id);
+    await testSql!`
+      UPDATE rag.ingestion_runs SET started_at = now() - interval '4 minutes' WHERE id = ${stale.id}
+    `;
+    expect(await refreshIngestionRunLease(stale.id, stale.attemptToken!)).toBe(true);
+    const active = await createIngestionRun("knowledge", { test: true }, staleKey);
+    expect(active).toMatchObject({ id: stale.id, status: "pending", attemptToken: null, created: false });
+    await testSql!`
+      UPDATE rag.ingestion_runs SET started_at = now() - interval '4 minutes' WHERE id = ${stale.id}
+    `;
+    const recovered = await createIngestionRun("knowledge", { test: true }, staleKey);
+    expect(recovered).toMatchObject({ id: stale.id, status: "pending", created: true });
+    expect(recovered.attemptToken).not.toBe(stale.attemptToken);
+    expect(await updateIngestionRun(stale.id, stale.attemptToken!, { status: "completed" })).toBe(false);
+    expect(await updateIngestionRun(stale.id, recovered.attemptToken!, { status: "completed" })).toBe(true);
+    expect(await refreshIngestionRunLease(stale.id, stale.attemptToken!)).toBe(false);
   });
 });

@@ -81,7 +81,7 @@ export async function getFreelanceIntentContext(): Promise<{
 
 export async function getKnowledgeDocById(
   documentId: string,
-): Promise<{ id: string; filename: string; content: string; indexed: boolean }> {
+): Promise<{ id: string; filename: string; content: string; indexed: boolean; updatedAt: string }> {
   return adminRequest("GET", `/api/v1/internal/knowledge/${documentId}`);
 }
 
