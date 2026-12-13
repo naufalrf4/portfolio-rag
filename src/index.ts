@@ -303,7 +303,12 @@ app.post("/ingest", async (c) => {
     ingestRequest.documentId = raw.documentId;
   }
   if (typeof raw.sourceType === "string") ingestRequest.sourceType = raw.sourceType;
-  if (typeof raw.sourceRevision === "string") ingestRequest.sourceRevision = raw.sourceRevision;
+  if (raw.sourceRevision !== undefined) {
+    if (typeof raw.sourceRevision !== "string" || !isTimestampRevision(raw.sourceRevision)) {
+      throw new RagServiceError("sourceRevision must be a valid revision.", "INVALID_INGEST_REQUEST", 400);
+    }
+    ingestRequest.sourceRevision = raw.sourceRevision;
+  }
   const idempotencyKey = c.req.header("Idempotency-Key");
   if (idempotencyKey && (idempotencyKey.length > 200 || idempotencyKey.trim() !== idempotencyKey)) {
     throw new RagServiceError("Idempotency-Key must be at most 200 characters and trimmed.", "INVALID_INGEST_REQUEST", 400);
@@ -326,12 +331,6 @@ app.post("/ingest", async (c) => {
 
   if (ingestRequest.type === "delete" && !["knowledge", "project", "blog"].includes(ingestRequest.sourceType ?? "")) {
     throw new RagServiceError("sourceType is required for deletion.", "INVALID_INGEST_REQUEST", 400);
-  }
-  if (
-    ingestRequest.sourceRevision !== undefined &&
-    !isTimestampRevision(ingestRequest.sourceRevision)
-  ) {
-    throw new RagServiceError("sourceRevision must be a valid revision.", "INVALID_INGEST_REQUEST", 400);
   }
   if (ingestRequest.type === "delete" && !ingestRequest.sourceRevision) {
     throw new RagServiceError("sourceRevision is required for deletion.", "INVALID_INGEST_REQUEST", 400);

@@ -76,6 +76,7 @@ repositoryTests("RAG document replacement transaction", () => {
     tags: ["test"],
     metadata: {},
     contentExcerpt: "test",
+    sourceRevision: "2099-12-12T00:00:00Z",
   };
 
   afterAll(async () => {
@@ -100,6 +101,7 @@ repositoryTests("RAG document replacement transaction", () => {
         {
           ...base,
           contentHash: "new",
+          sourceRevision: "2099-12-12T00:00:01Z",
           chunks: [
             chunk("partially inserted replacement", 0),
             chunk("invalid dimension", 1, 1535),
@@ -123,15 +125,30 @@ repositoryTests("RAG document replacement transaction", () => {
     expect([...chunks]).toEqual([{ content: "old chunk" }]);
   });
 
+  test("a delete received before the first insert keeps array tags on the tombstone", async () => {
+    const missing = `${sourceRef}-absent`;
+    try {
+      await removeDocument({ sourceType: base.sourceType, sourceRef: missing, sourceRevision: base.sourceRevision }, testSql!);
+      const [row] = await testSql!`
+        SELECT status, tags FROM rag.documents WHERE source_type = ${base.sourceType} AND source_ref = ${missing}
+      `;
+      expect(row).toMatchObject({ status: "deleted", tags: [] });
+    } finally {
+      await testSql!`DELETE FROM rag.documents WHERE source_type = ${base.sourceType} AND source_ref = ${missing}`;
+    }
+  });
+
   test("serializes concurrent replacements for a new source without mixing chunks", async () => {
     const concurrentSourceRef = `${sourceRef}-concurrent`;
     const writes = [
       {
         contentHash: "concurrent-a",
+        sourceRevision: "2099-12-12T00:00:02Z",
         chunks: [chunk("a-0", 0, 1536, concurrentSourceRef), chunk("a-1", 1, 1536, concurrentSourceRef)],
       },
       {
         contentHash: "concurrent-b",
+        sourceRevision: "2099-12-12T00:00:03Z",
         chunks: [chunk("b-0", 0, 1536, concurrentSourceRef), chunk("b-1", 1, 1536, concurrentSourceRef), chunk("b-2", 2, 1536, concurrentSourceRef)],
       },
     ];
@@ -189,6 +206,13 @@ repositoryTests("RAG document replacement transaction", () => {
       sourceRef,
       sourceRevision: "2099-12-13T00:00:03Z",
     }, testSql!);
+    await expect(replaceDocument({
+      ...base, sourceRevision: undefined as unknown as string, contentHash: "stale", chunks: [],
+    }, testSql!)).rejects.toThrow("requires a valid source revision");
+    const [tombstone] = await testSql!`
+      SELECT tags FROM rag.documents WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
+    `;
+    expect(tombstone?.tags).toEqual([]);
     const staleAfterDelete = await replaceDocument({
       ...base,
       sourceRevision: revision2,

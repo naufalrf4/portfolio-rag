@@ -5,7 +5,7 @@ Object.defineProperty(config, 'ragIngestServiceToken', { value: 'test-ingest-tok
 const { default: server } = await import('./index');
 
 describe('ingest revision validation', () => {
-  test.each(['infinity', '-infinity'])('rejects PostgreSQL %s before ingestion', async (sourceRevision) => {
+  test.each(['infinity', '-infinity', '1700000000000', 123, null, {}, false])('rejects invalid %j before ingestion', async (sourceRevision) => {
     const response = await server.fetch(new Request('http://localhost/ingest', {
       method: 'POST',
       headers: {

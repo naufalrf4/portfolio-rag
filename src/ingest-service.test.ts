@@ -86,3 +86,64 @@ test("a skipped knowledge write checks the content hash before retrying acknowle
   expect(confirm).toHaveBeenCalledTimes(1);
   expect(confirm).toHaveBeenCalledWith(doc.id, revision);
 });
+
+test("a reused key for another operation never reaches document deletion", async () => {
+  setup();
+  spyOn(repository, "createIngestionRun").mockResolvedValue({
+    id: "run", status: "completed", created: false, attemptToken: null, operationMatches: false,
+  });
+  const remove = spyOn(repository, "removeDocument").mockResolvedValue();
+  await expect(ingest({
+    type: "delete", sourceType: "knowledge", documentId: "doc", sourceRevision: revision, idempotencyKey: "k",
+  })).rejects.toMatchObject({ code: "INGEST_IDEMPOTENCY_CONFLICT", statusCode: 409 });
+  expect(remove).not.toHaveBeenCalled();
+});
+
+test.each([null, "invalid", undefined])("an export with revision %j fails before any write", async (value) => {
+  const update = setup();
+  spyOn(admin, "getContentExport").mockResolvedValue({
+    aboutMe: { bio: "Bio", experience: [], skills: [], sourceRevision: revision },
+    projects: [], blogs: [],
+    knowledgeDocs: [{
+      id: "doc", content: "text", filename: "doc.txt", indexed: false, sourceRevision: value as string,
+    }],
+  });
+  await expect(ingest({ type: "all" })).rejects.toMatchObject({ code: "INVALID_SOURCE_REVISION" });
+  expect(update.mock.calls[0]?.[2].status).toBe("failed");
+  expect(embedding.embedTexts).not.toHaveBeenCalled();
+});
+
+test("single knowledge uses the same explicit sourceRevision as bulk", async () => {
+  setup();
+  spyOn(admin, "getKnowledgeDocById").mockResolvedValue({
+    id: "doc", filename: "doc.txt", content: "text", indexed: false,
+    updatedAt: "2026-12-12T01:00:00Z", sourceRevision: revision,
+  });
+  spyOn(repository, "hasReadyDocument").mockResolvedValue(false);
+  await ingest({ type: "knowledge", documentId: "doc" });
+  expect(repository.replaceDocument).toHaveBeenCalledWith(expect.objectContaining({ sourceRevision: revision }));
+});
+
+test("lease loss during embedding stops a bulk run before writes, acknowledgements and later items", async () => {
+  setup();
+  let heartbeat!: () => Promise<void>;
+  spyOn(globalThis, "setInterval").mockImplementation(((fn: () => Promise<void>) => {
+    heartbeat = fn;
+    return { unref() {} };
+  }) as unknown as typeof setInterval);
+  spyOn(repository, "refreshIngestionRunLease").mockResolvedValue(false);
+  spyOn(admin, "getContentExport").mockResolvedValue({
+    aboutMe: { bio: "Bio", experience: [], skills: [], sourceRevision: revision },
+    projects: [], blogs: [],
+    knowledgeDocs: [{ id: "doc", content: "text", filename: "doc.txt", indexed: false, sourceRevision: revision }],
+  });
+  spyOn(embedding, "embedTexts").mockImplementation(async () => {
+    await heartbeat();
+    return [[1]];
+  });
+  const confirm = spyOn(admin, "markKnowledgeDocIndexed").mockResolvedValue(true);
+  await expect(ingest({ type: "all" })).rejects.toMatchObject({ code: "INGEST_ATTEMPT_SUPERSEDED" });
+  expect(embedding.embedTexts).toHaveBeenCalledTimes(1);
+  expect(repository.replaceDocument).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+});

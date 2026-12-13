@@ -136,6 +136,14 @@ export async function fetchLlmConfigFromAdmin(): Promise<AdminLlmConfigResponse>
   }
 }
 
+function isLlmSlot(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const slot = value as Record<string, unknown>;
+  return (slot.provider === "gemini" || slot.provider === "openai-compatible") &&
+    typeof slot.baseUrl === "string" && (slot.provider === "gemini" || !!slot.baseUrl.trim()) &&
+    typeof slot.apiKey === "string" && typeof slot.model === "string" && !!slot.model.trim();
+}
+
 export function readAdminLlmConfig(payload: unknown): AdminLlmConfigResponse {
   if (isSuccessEnvelope<AdminLlmConfigResponse | null>(payload)) {
     if (payload.data === null) {
@@ -145,7 +153,13 @@ export function readAdminLlmConfig(payload: unknown): AdminLlmConfigResponse {
         502,
       );
     }
-    if (payload.data?.main && payload.data.embedding) return payload.data;
+    const data = payload.data;
+    if (isLlmSlot(data?.main) && isLlmSlot(data.embedding) &&
+        (data.fallback === null || isLlmSlot(data.fallback)) &&
+        Number.isSafeInteger(data.embeddingDimension) && data.embeddingDimension > 0 &&
+        (data.typesafeApiKey === undefined || typeof data.typesafeApiKey === "string")) {
+      return data;
+    }
   }
   throw new RagServiceError(
     "Invalid Admin LLM config response.",

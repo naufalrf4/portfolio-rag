@@ -33,6 +33,20 @@ describe("resolveAgentConfig", () => {
     )).toEqual(DEFAULT_AGENT_CONFIG);
   });
 
+  it("rejects incomplete provider slots before caching the Admin response", () => {
+    const config = adminResponse(disabledBookingConfig);
+    for (const broken of [
+      { main: {} }, { embedding: "ok" }, { fallback: [] },
+      { main: { ...config.main, model: "" } }, { embedding: { ...config.embedding, apiKey: null } },
+      { main: { ...config.main, provider: "unknown" } }, { embeddingDimension: 0 },
+    ]) {
+      expect(() => readAdminLlmConfig({ success: true, data: { ...config, ...broken } }))
+        .toThrow("Invalid Admin LLM config");
+    }
+    const gemini = { ...config.main, provider: "gemini", baseUrl: "" };
+    expect(readAdminLlmConfig({ success: true, data: { ...config, main: gemini } }).main).toEqual(gemini);
+  });
+
   it("keeps Admin tool restrictions when loading a valid saved configuration", async () => {
     const result = await resolveAgentConfig(
       async () => readAdminLlmConfig({ success: true, data: adminResponse(disabledBookingConfig) }),

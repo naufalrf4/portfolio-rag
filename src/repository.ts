@@ -1,3 +1,4 @@
+import { isTimestampRevision } from "@naufalrf/contracts";
 import { sql } from "./db";
 import type { Sql } from "./db";
 import type { ChunkWritePayload, RetrievedChunk } from "./types";
@@ -114,11 +115,14 @@ export async function replaceDocument(
     metadata: Record<string, unknown>;
     contentHash: string | null;
     contentExcerpt: string | null;
-    sourceRevision?: string | undefined;
+    sourceRevision: string;
     chunks: ChunkWritePayload[];
   },
   database: Sql = sql,
 ): Promise<DocRow | null> {
+  if (typeof params.sourceRevision !== "string" || !isTimestampRevision(params.sourceRevision)) {
+    throw new Error("replaceDocument requires a valid source revision");
+  }
   for (const chunk of params.chunks) {
     if (chunk.embedding.length === 0) {
       throw new Error(
@@ -140,7 +144,7 @@ export async function replaceDocument(
           params.metadata as Record<string, string | number | boolean | null>,
         )},
         ${params.contentHash}, ${params.contentExcerpt},
-        COALESCE(${params.sourceRevision ?? null}::timestamptz, now()), 'ready'
+        ${params.sourceRevision}::timestamptz, 'ready'
       )
       ON CONFLICT (source_type, source_ref) DO UPDATE SET
         title = EXCLUDED.title,
@@ -222,14 +226,14 @@ export async function removeDocument(params: {
   await database.begin(async (tx) => {
     const rows = await tx<{ id: string }[]>`
       INSERT INTO rag.documents (
-        source_type, source_ref, title, visibility, sensitivity, status, source_revision
+        source_type, source_ref, title, visibility, sensitivity, tags, status, source_revision
       ) VALUES (
         ${params.sourceType}, ${params.sourceRef}, 'Deleted source', 'private',
-        'normal', 'deleted', ${params.sourceRevision}::timestamptz
+        'normal', '[]'::jsonb, 'deleted', ${params.sourceRevision}::timestamptz
       )
       ON CONFLICT (source_type, source_ref) DO UPDATE SET
         title = 'Deleted source', visibility = 'private', sensitivity = 'normal',
-        storage_key = NULL, mime_type = NULL, tags = '{}', metadata = '{}',
+        storage_key = NULL, mime_type = NULL, tags = EXCLUDED.tags, metadata = '{}',
         content_hash = NULL, content_excerpt = NULL,
         status = 'deleted', source_revision = EXCLUDED.source_revision, updated_at = now()
       WHERE rag.documents.source_revision < EXCLUDED.source_revision
