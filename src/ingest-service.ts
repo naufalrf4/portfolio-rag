@@ -96,7 +96,7 @@ async function ingestTextDocument(params: {
   tags: string[];
   extraMetadata: Record<string, unknown>;
   sourceRevision?: string | undefined;
-}): Promise<{ chunksWritten: number; source: string }> {
+}): Promise<{ chunksWritten: number; source: string; contentHash: string }> {
   const {
     sourceType,
     sourceRef,
@@ -184,7 +184,7 @@ async function ingestTextDocument(params: {
     chunks: chunkRows,
   });
 
-  return { chunksWritten: saved ? chunkRows.length : 0, source };
+  return { chunksWritten: saved ? chunkRows.length : 0, source, contentHash };
 }
 
 async function ingestKnowledgeDoc(
@@ -193,6 +193,10 @@ async function ingestKnowledgeDoc(
   sourceRevision?: string | undefined,
 ): Promise<{ chunksWritten: number; source: string }> {
   const revision = sourceRevision ?? doc.updatedAt;
+  if (sourceRevision && doc.updatedAt && Date.parse(sourceRevision) < Date.parse(doc.updatedAt)) {
+    // A delayed event must not label newer Admin content with the older revision.
+    return { chunksWritten: 0, source: `knowledge:${doc.id}` };
+  }
   const result = await ingestTextDocument({
     sourceType: "knowledge",
     sourceRef: doc.id,
@@ -206,7 +210,12 @@ async function ingestKnowledgeDoc(
     extraMetadata: { origin: "knowledge-doc", run_id: runId },
     sourceRevision: revision,
   });
-  if (revision) await adminClient.markKnowledgeDocIndexed(doc.id, revision);
+  // A previous write can commit before its Admin acknowledgement is lost.
+  // A stale revision, changed payload or tombstone must never be acknowledged.
+  if (revision && (result.chunksWritten > 0 ||
+    await repository.hasReadyDocument("knowledge", doc.id, revision, result.contentHash))) {
+    await adminClient.markKnowledgeDocIndexed(doc.id, revision);
+  }
   return result;
 }
 
@@ -357,7 +366,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
         409,
       );
     }
-    if (run.status === 'completed' || run.status === 'partial') {
+    if (run.status === 'completed') {
       return { success: true, chunksIngested: 0, source: request.documentId ?? request.type };
     }
     throw new RagServiceError('An ingestion with this idempotency key is already claimed.', 'INGEST_IN_PROGRESS', 409);
@@ -515,7 +524,9 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
       chunksWritten: totalChunks,
       errorMessage: errors.length > 0 ? errors.join("; ") : null,
     });
-    return { success: true, chunksIngested: totalChunks, source: "all" };
+    if (status === "completed") {
+      return { success: true, chunksIngested: totalChunks, source: "all" };
+    }
   } catch (err) {
     await repository.updateIngestionRun(runId, attemptToken, {
       status: "failed",
@@ -525,4 +536,7 @@ export async function ingest(request: IngestRequest): Promise<IngestResponse> {
   } finally {
     clearInterval(leaseHeartbeat);
   }
+
+  // Keep the partial run and item diagnostics intact for a same-key retry.
+  throw new RagServiceError("Some documents could not be indexed. Retry the ingestion.", "INGEST_PARTIAL", 502);
 }

@@ -198,6 +198,22 @@ export async function replaceDocument(
   });
 }
 
+export async function hasReadyDocument(
+  sourceType: string,
+  sourceRef: string,
+  sourceRevision: string,
+  contentHash: string,
+  database: Sql = sql,
+): Promise<boolean> {
+  const rows = await database`
+    SELECT 1 FROM rag.documents
+    WHERE source_type = ${sourceType} AND source_ref = ${sourceRef}
+      AND source_revision = ${sourceRevision}::timestamptz
+      AND status = 'ready' AND content_hash = ${contentHash}
+  `;
+  return rows.length > 0;
+}
+
 export async function removeDocument(params: {
   sourceType: string;
   sourceRef: string;
@@ -254,7 +270,7 @@ export async function createIngestionRun(
     WHERE rag.ingestion_runs.trigger_type = EXCLUDED.trigger_type
       AND rag.ingestion_runs.request_payload = EXCLUDED.request_payload
       AND (
-        rag.ingestion_runs.status = 'failed'
+        rag.ingestion_runs.status IN ('failed', 'partial')
         OR (rag.ingestion_runs.status = 'pending' AND rag.ingestion_runs.started_at < now() - interval '3 minutes')
       )
     RETURNING id, status, attempt_token

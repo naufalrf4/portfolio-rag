@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import postgres from "postgres";
 import {
   createIngestionRun,
+  hasReadyDocument,
   refreshIngestionRunLease,
   removeDocument,
   replaceDocument,
@@ -169,6 +170,9 @@ repositoryTests("RAG document replacement transaction", () => {
       chunks: [chunk("older content", 0)],
     }, testSql!);
     expect(stale).toBeNull();
+    expect(await hasReadyDocument(base.sourceType, sourceRef, revision1, "older", testSql!)).toBe(false);
+    expect(await hasReadyDocument(base.sourceType, sourceRef, revision2, "older", testSql!)).toBe(false);
+    expect(await hasReadyDocument(base.sourceType, sourceRef, revision2, "newer", testSql!)).toBe(true);
     const chunksAfterStaleWrite = await testSql!<{ content: string }[]>`
       SELECT content FROM rag.chunks
       WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
@@ -188,6 +192,7 @@ repositoryTests("RAG document replacement transaction", () => {
       chunks: [chunk("newer content", 0)],
     }, testSql!);
     expect(staleAfterDelete).toBeNull();
+    expect(await hasReadyDocument(base.sourceType, sourceRef, revision2, "newer", testSql!)).toBe(false);
     const chunksAfterStaleDeleteReplay = await testSql!<{ count: string }[]>`
       SELECT count(*)::text AS count FROM rag.chunks
       WHERE source_type = ${base.sourceType} AND source_ref = ${sourceRef}
@@ -205,6 +210,31 @@ repositoryTests("RAG document replacement transaction", () => {
     expect(rows[0]?.status).toBe("deleted");
     expect(new Date(rows[0]!.source_revision).toISOString()).toBe("2099-12-13T00:00:03.000Z");
     expect(chunks[0]?.count).toBe("0");
+  });
+
+  test("only one matching retry can reclaim a partial full ingestion", async () => {
+    const key = `repository-partial:${crypto.randomUUID()}`;
+    const claim = () => createIngestionRun("all", { type: "all" }, key, testSql!);
+    const first = await claim();
+    ingestionRunIds.push(first.id);
+    expect(await updateIngestionRun(first.id, first.attemptToken!, {
+      status: "partial", chunksWritten: 2, errorMessage: "blog failed",
+    }, testSql!)).toBe(true);
+    expect(await createIngestionRun("all", { type: "other" }, key, testSql!))
+      .toMatchObject({ created: false, operationMatches: false });
+
+    const retries = await Promise.all([claim(), claim()]);
+    expect(retries.filter((run) => run.created)).toHaveLength(1);
+    const winner = retries.find((run) => run.created)!;
+    expect(winner).toMatchObject({ id: first.id, status: "pending" });
+    expect(winner.attemptToken).not.toBe(first.attemptToken);
+    const [row] = await testSql!`
+      SELECT chunks_written, error_message, completed_at FROM rag.ingestion_runs WHERE id = ${first.id}
+    `;
+    expect(row).toMatchObject({ chunks_written: 0, error_message: null, completed_at: null });
+    expect(await updateIngestionRun(first.id, first.attemptToken!, { status: "completed" }, testSql!)).toBe(false);
+    expect(await updateIngestionRun(first.id, winner.attemptToken!, { status: "completed" }, testSql!)).toBe(true);
+    expect(await claim()).toMatchObject({ created: false, status: "completed" });
   });
 
   test("deduplicates keys, recovers stale runs, and fences superseded attempts", async () => {
