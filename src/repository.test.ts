@@ -1,4 +1,8 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, mock, spyOn, test } from "bun:test";
+import * as admin from "./admin-client";
+import * as embedding from "./embedding";
+import * as repository from "./repository";
+import { ingest } from "./ingest-service";
 import postgres from "postgres";
 import {
   createIngestionRun,
@@ -210,6 +214,50 @@ repositoryTests("RAG document replacement transaction", () => {
     expect(rows[0]?.status).toBe("deleted");
     expect(new Date(rows[0]!.source_revision).toISOString()).toBe("2099-12-13T00:00:03.000Z");
     expect(chunks[0]?.count).toBe("0");
+  });
+
+  test("knowledge acknowledgement requires a ready, matching database row", async () => {
+    const id = crypto.randomUUID();
+    const rev = "2026-12-13T00:00:00.000Z";
+    const doc = { id, filename: "match.md", content: "original", indexed: false, updatedAt: rev };
+    const request = { type: "knowledge", documentId: id, sourceRevision: rev } as const;
+    // Route every database operation through the loopback pool validated above.
+    const read = repository.hasReadyDocument;
+    const write = repository.replaceDocument;
+    try {
+      spyOn(repository, "createIngestionRun").mockResolvedValue({
+        id: "run", status: "pending", attemptToken: "attempt", created: true, operationMatches: true,
+      });
+      spyOn(repository, "updateIngestionRun").mockResolvedValue(true);
+      spyOn(repository, "replaceDocument").mockImplementation((p) => write(p, testSql!));
+      spyOn(repository, "hasReadyDocument").mockImplementation((type, ref, revision, hash) =>
+        read(type, ref, revision, hash, testSql!));
+      spyOn(embedding, "embedTexts").mockResolvedValue([Array(1536).fill(0.1)]);
+      const fetchDoc = spyOn(admin, "getKnowledgeDocById").mockResolvedValue(doc);
+      const confirm = spyOn(admin, "markKnowledgeDocIndexed").mockResolvedValue(true);
+
+      await ingest(request);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      confirm.mockClear();
+      fetchDoc.mockResolvedValueOnce({ ...doc, content: "changed at same revision" });
+      await ingest(request);
+      expect(confirm).not.toHaveBeenCalled();
+      await ingest(request);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      confirm.mockClear();
+      await testSql!`
+        UPDATE rag.documents SET source_revision = source_revision + interval '1 millisecond'
+        WHERE source_type = 'knowledge' AND source_ref = ${id}
+      `;
+      await ingest(request);
+      expect(confirm).not.toHaveBeenCalled();
+      await removeDocument({ sourceType: "knowledge", sourceRef: id, sourceRevision: "2026-12-13T00:00:01Z" }, testSql!);
+      await ingest(request);
+      expect(confirm).not.toHaveBeenCalled();
+    } finally {
+      mock.restore();
+      await testSql!`DELETE FROM rag.documents WHERE source_type = 'knowledge' AND source_ref = ${id}`;
+    }
   });
 
   test("only one matching retry can reclaim a partial full ingestion", async () => {

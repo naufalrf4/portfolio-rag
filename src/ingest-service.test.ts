@@ -68,7 +68,7 @@ test.each([
   expect(repository.replaceDocument).not.toHaveBeenCalled();
 });
 
-test("only an exact ready replay can retry a lost knowledge acknowledgement", async () => {
+test("a skipped knowledge write checks the content hash before retrying acknowledgement", async () => {
   setup();
   const doc = { id: "doc", filename: "doc.txt", content: "text", indexed: false, updatedAt: revision };
   spyOn(admin, "getKnowledgeDocById").mockResolvedValue(doc);
@@ -79,7 +79,10 @@ test("only an exact ready replay can retry a lost knowledge acknowledgement", as
   await ingest(input);
   expect(confirm).not.toHaveBeenCalled();
   await ingest(input);
-  expect(ready).toHaveBeenCalledWith("knowledge", doc.id, revision, expect.any(String));
+  const hash = new Bun.CryptoHasher("sha256").update(doc.content).digest("hex");
+  expect(ready).toHaveBeenCalledTimes(2);
+  expect(ready).toHaveBeenNthCalledWith(1, "knowledge", doc.id, revision, hash);
+  expect(ready).toHaveBeenNthCalledWith(2, "knowledge", doc.id, revision, hash);
   expect(confirm).toHaveBeenCalledTimes(1);
   expect(confirm).toHaveBeenCalledWith(doc.id, revision);
 });
