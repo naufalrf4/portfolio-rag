@@ -11,7 +11,7 @@ import { RagServiceError } from "./errors";
 import { executeSubmitGuestbook, executeSendMessage, executeCreateBooking } from "./agentic-tools";
 import { checkRateLimit, getRateLimitHeaders } from "./rate-limiter";
 import { fetchLlmConfigFromAdmin } from "./llm-config-service";
-import { isTimestampRevision } from "./source-revision";
+import { isTimestampRevision } from "@naufalrf/contracts";
 
 const app = new Hono();
 
